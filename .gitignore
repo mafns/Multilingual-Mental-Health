@@ -1,0 +1,18 @@
+# Python & virtual environment
+venv/
+__pycache__/
+*.pyc
+.env
+
+# Next.js & Node
+frontend/node_modules/
+frontend/.next/
+frontend/out/
+
+# Audio storage & cache
+storage/
+/tmp/tts_cache/
+*.webm
+*.mp3
+training_data_log.jsonl
+sessions_store.jsonl
