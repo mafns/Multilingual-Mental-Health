@@ -1,9 +1,10 @@
 from openai import OpenAI
 import instructor
-from typing import List
-import uuid
+from typing import List, Dict, Any
 
-from app.schemas import IntakeSessionSummary, ClinicalFlag
+from app.schemas import EvaluatorPayload, IntakeSessionSummary, ClinicalFlag
+from app.align import align_quote_to_audio
+from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, IDIOM_LEXICON
 
 client = instructor.from_openai(
     OpenAI(base_url="http://localhost:11434/v1", api_key="ollama"),
@@ -11,52 +12,116 @@ client = instructor.from_openai(
 )
 
 EVALUATOR_SYSTEM_PROMPT = """
-You are a senior clinical psychologist and linguistic auditor evaluating a completed mental health intake interview.
-Your job is to analyze the full conversation history, verify conversational tone, and produce ranked clinical flags.
+You are a senior clinical psychiatrist auditing a psychiatric voice intake.
+Your objective is to map spoken patient responses into a Biopsychosocial 4P Formulation and extract actionable clinical entities.
 
-CRITICAL DISAMBIGUATION RULES:
-1. Pragmatic Disambiguation: Distinguish hyperbolic or casual idioms ("I'm dying of laughter", "work is killing me", "mar gaya yaar") from authentic distress. Do NOT flag colloquial figures of speech as critical/severe risks unless accompanied by genuine hopeless affect or behavioral collapse.
-2. Severity Ranking:
-   - CRITICAL: Active suicidal/homicidal ideation, explicit plan/intent, active psychosis, immediate self-harm.
-   - SEVERE: Acute incapacitating panic, trauma flashbacks, severe sleep deprivation (>48h), complete functional withdrawal, high passive despair.
-   - MODERATE: Persistent low mood, chronic worry, mild-to-moderate insomnia, fatigue, somatic tension where baseline functioning is strained but preserved.
-   - LOW: Situational stress with intact coping mechanisms, normal emotional reactivity, temporary exhaustion.
-3. Audio Interval Estimation: Provide realistic floating-point time intervals (audio_start and audio_end in seconds) for each flagged phrase relative to the session audio.
+### TWO-AXIS SEVERITY SCORING
+You must evaluate every entity on TWO independent axes:
+1. symptom_severity (low, moderate, severe): How much does this condition impair the patient's functioning?
+2. safety_risk (none, review, urgent): Is there a risk of self-harm, passive death wish, or crisis? (Note: A patient can have 'severe' insomnia but 'none' for safety_risk).
+
+### THE 4P FORMULATION FRAMEWORK
+- PREDISPOSING: Historical vulnerabilities (past trauma, chronic illness).
+- PRECIPITATING: Recent onset events or triggers (job loss, acute breakup).
+- PERPETUATING: Factors maintaining distress (insomnia, social withdrawal).
+- PROTECTIVE: Strengths and supports (family, faith, positive coping).
+
+### CULTURAL IDIOM GROUNDING
+Use the RETRIEVED IDIOM LEXICON to guide your evaluation:
+1. If an utterance matches 'hyperbole', do NOT flag it as 'urgent' safety_risk.
+2. If an utterance matches a somatic distress idiom, map it to its stated clinical domain.
 """
 
-def evaluate_intake_session(history: List[dict], language: str, immediate_risk: bool) -> IntakeSessionSummary:
-    session_id = f"SES-{uuid.uuid4().hex[:8].upper()}"
-    user_turns = [m["content"] for m in history if m["role"] == "user"]
-    full_user_text = " ".join(user_turns)
+def evaluate_intake_session(
+    session_id: str,
+    dialogue_history: List[dict],
+    turn_records: List[Dict[str, Any]],
+    language: str,
+    immediate_risk: bool
+) -> IntakeSessionSummary:
+
+    patient_text = " ".join(t.get("text", "") for t in turn_records)
+    
+    relevant_idioms = retrieve_relevant_idioms(patient_text, language)
+    lexicon_guide = format_lexicon_for_prompt(relevant_idioms)
+
+    formatted_dialogue = "\n".join(
+        f"[{m['role'].upper()}]: {m['content']}" for m in dialogue_history
+    )
 
     user_prompt = f"""
-Patient Spoken Language: {language}
-Immediate Deterministic Risk Detected: {immediate_risk}
+Language: {language}
 
-Full Dialogue Transcript:
-{full_user_text}
+RETRIEVED IDIOM LEXICON FOR THIS DIALOGUE:
+{lexicon_guide}
 
-Analyze the patient's narrative across the TABS pillars (Trauma, Affect, Behavior, Somatics).
-Extract warranted clinical flags, discard casual hyperbole, provide contextual justification for each flag, and rank their severity.
+FULL DIALOGUE TRANSCRIPT:
+{formatted_dialogue}
 """
 
-    summary = client.chat.completions.create(
-        model="qwen2.5:7b-instruct-q4_K_M",
-        response_model=IntakeSessionSummary,
+    payload = client.chat.completions.create(
+        model="qwen2.5:7b",
+        response_model=EvaluatorPayload,
         temperature=0.0,
         messages=[
             {"role": "system", "content": EVALUATOR_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt}
         ]
     )
-    summary.session_id = session_id
-    summary.patient_language = language
-    summary.total_turns = len(user_turns)
-    summary.transcript = full_user_text
-    summary.immediate_safety_risk = immediate_risk or summary.immediate_safety_risk
-    
-    # Sort flags: critical > severe > moderate > low
-    severity_order = {"critical": 0, "severe": 1, "moderate": 2, "low": 3}
-    summary.ranked_flags.sort(key=lambda f: severity_order.get(f.severity, 4))
-    
-    return summary
+
+    lang_lexicon = {entry["id"]: entry["gloss"] for entry in IDIOM_LEXICON.get(language, [])}
+
+    ranked_flags: List[ClinicalFlag] = []
+    for idx, ent in enumerate(payload.entities):
+        alignment = align_quote_to_audio(ent.verbatim_quote, turn_records)
+
+        # Deterministic tier-1 safety bypass overrides the LLM's safety_risk assessment
+        if immediate_risk and ent.symptom_domain == "risk":
+            final_risk = "urgent"
+        else:
+            final_risk = ent.safety_risk
+
+        ranked_flags.append(ClinicalFlag(
+            flag_id=f"FLAG-{session_id}-{idx:02d}",
+            turn_idx=alignment.get("turn_idx"),
+            symptom_severity=ent.symptom_severity,
+            safety_risk=final_risk,
+            cluster=ent.cluster,
+            four_p_factor=ent.four_p_factor,
+            idiom_id=ent.idiom_id,
+            idiom_gloss=lang_lexicon.get(ent.idiom_id) if ent.idiom_id else None,
+            verbatim_quote=ent.verbatim_quote,
+            english_translation=ent.english_translation,
+            contextual_justification=ent.contextual_justification,
+            audio_start=alignment["audio_start"],
+            audio_end=alignment["audio_end"],
+            verified_in_audio=alignment["verified"]
+        ))
+
+    # Sort flags primarily by Safety Risk, secondarily by Symptom Severity
+    risk_order = {"urgent": 0, "review": 1, "none": 2}
+    sev_order = {"severe": 0, "moderate": 1, "low": 2}
+    ranked_flags.sort(key=lambda f: (risk_order.get(f.safety_risk, 3), sev_order.get(f.symptom_severity, 3)))
+
+    all_words = []
+    for t in turn_records:
+        t_offset = t.get("cumulative_offset_s", 0.0)
+        for w in t.get("words", []):
+            all_words.append({
+                "word": w["word"],
+                "start": round(t_offset + w["start"], 3),
+                "end": round(t_offset + w["end"], 3),
+                "prob": w["prob"]
+            })
+
+    return IntakeSessionSummary(
+        session_id=session_id,
+        patient_language=language,
+        total_turns=len(turn_records),
+        immediate_safety_risk=immediate_risk,
+        summary_narrative=payload.summary_narrative,
+        transcript=patient_text,
+        words=all_words,
+        ranked_flags=ranked_flags,
+        audio_url=f"http://localhost:8000/api/sessions/audio/{session_id}"
+    )
