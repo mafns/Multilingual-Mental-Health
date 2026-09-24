@@ -1,18 +1,29 @@
-# Python & virtual environment
+# Python & Virtual Environment
 venv/
 __pycache__/
 *.pyc
-.env
 
-# Next.js & Node
+# Heavy TTS Model Weights & Binaries
+assets/voices/*.onnx
+assets/voices/*.onnx.json
+assets/voices/*.bin
+assets/voices/*.json
+
+# Storage, Sessions & Logs
+storage/
+*.jsonl
+/tmp/tts_cache/
+
+# Audio Formats
+*.webm
+*.wav
+*.mp3
+
+# Frontend
 frontend/node_modules/
 frontend/.next/
 frontend/out/
 
-# Audio storage & cache
-storage/
-/tmp/tts_cache/
-*.webm
-*.mp3
-training_data_log.jsonl
-sessions_store.jsonl
+# Environment Variables
+.env
+.env.local

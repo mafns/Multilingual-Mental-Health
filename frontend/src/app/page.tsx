@@ -1,216 +1,303 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import WaveSurfer from "wavesurfer.js";
-import { Play, Pause, AlertTriangle, Clock, ShieldAlert, Sparkles } from "lucide-react";
+import React, { useState, useRef } from "react";
+import { Mic, Square, PhoneCall, ShieldAlert, CheckCircle2, Loader2, Volume2, Play } from "lucide-react";
 
-interface ClinicalEntity {
-  verbatim_native_text: str;
-  english_translation: string;
-  four_p_factor: "predisposing" | "precipitating" | "perpetuating" | "protective";
-  symptom_domain: "affective" | "somatic" | "functional" | "risk" | "resource";
-  severity: "mild" | "moderate" | "severe";
-  audio_start: number;
-  audio_end: number;
+interface CrisisResource {
+  spoken_message: string;
+  helpline_name: string;
+  helpline_number: string;
 }
 
-interface IntakeResponse {
-  detected_language: string;
-  transcript: string;
-  immediate_safety_risk: boolean;
-  entities: ClinicalEntity[];
+interface ChatMessage {
+  role: "assistant" | "user";
+  content: string;
+  audioUrl?: string | null;
 }
 
-const FACTOR_COLORS: Record<string, string> = {
-  predisposing: "border-purple-500/30 bg-purple-500/10 text-purple-300",
-  precipitating: "border-amber-500/30 bg-amber-500/10 text-amber-300",
-  perpetuating: "border-red-500/30 bg-red-500/10 text-red-300",
-  protective: "border-emerald-500/30 bg-emerald-500/10 text-emerald-300",
-};
+export default function PatientIntake() {
+  const [language, setLanguage] = useState("en");
+  const [sessionId, setSessionId] = useState("");
+  const [started, setStarted] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [isProcessing, setIsProcessing] = useState(false);
+  const [isFinalizing, setIsFinalizing] = useState(false);
+  const [conversation, setConversation] = useState<ChatMessage[]>([]);
+  const [crisisHalt, setCrisisHalt] = useState<CrisisResource | null>(null);
+  const [sessionCompleted, setSessionCompleted] = useState(false);
+  const [currentlyPlayingUrl, setCurrentlyPlayingUrl] = useState<string | null>(null);
 
-export default function ClinicalDashboard() {
-  const [file, setFile] = useState<File | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [loading, setLoading] = useState(false);
-  const [data, setData] = useState<IntakeResponse | null>(null);
-  const [activeEntity, setActiveEntity] = useState<ClinicalEntity | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const activeAudioPlayerRef = useRef<HTMLAudioElement | null>(null);
 
-  const waveformRef = useRef<HTMLDivElement>(null);
-  const wavesurfer = useRef<WaveSurfer | null>(null);
+  const playAudio = (url: string) => {
+    if (!url) return;
 
-  useEffect(() => {
-    if (!waveformRef.current) return;
+    if (activeAudioPlayerRef.current) {
+      activeAudioPlayerRef.current.pause();
+    }
 
-    wavesurfer.current = WaveSurfer.create({
-      container: waveformRef.current,
-      waveColor: "#475569",
-      progressColor: "#38bdf8",
-      cursorColor: "#f8fafc",
-      barWidth: 2,
-      barGap: 3,
-      height: 72,
-      normalize: true,
-    });
+    const audio = new Audio(url);
+    activeAudioPlayerRef.current = audio;
+    setCurrentlyPlayingUrl(url);
 
-    wavesurfer.current.on("play", () => setIsPlaying(true));
-    wavesurfer.current.on("pause", () => setIsPlaying(false));
-
-    return () => {
-      wavesurfer.current?.destroy();
+    audio.onended = () => setCurrentlyPlayingUrl(null);
+    audio.onerror = (e) => {
+      console.error("Audio playback error:", e);
+      setCurrentlyPlayingUrl(null);
     };
-  }, []);
 
-  const handleAudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selectedFile = e.target.files?.[0];
-    if (!selectedFile) return;
-
-    setFile(selectedFile);
-    const audioUrl = URL.createObjectURL(selectedFile);
-    wavesurfer.current?.load(audioUrl);
+    audio.play().catch((err) => {
+      console.warn("Autoplay blocked by browser. User must click the message audio button:", err);
+      setCurrentlyPlayingUrl(null);
+    });
   };
 
-  const processAudio = async () => {
-    if (!file) return;
-    setLoading(true);
-    setData(null);
+  const startSession = async () => {
+    const cleanId = `SES-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
+    setSessionId(cleanId);
+    setStarted(true);
 
-    const formData = new FormData();
-    formData.append("file", file);
+    const initialPrompts: Record<string, string> = {
+      en: "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
+      hi: "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
+      ar: "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
+      fil: "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
+    };
 
+    const promptText = initialPrompts[language] || initialPrompts.en;
+
+    // Fetch synthesized audio for the greeting
     try {
-      const res = await fetch("http://localhost:8000/api/intake/process", {
-        method: "POST",
-        body: formData,
-      });
-      const result = await res.json();
-      setData(result);
-    } catch (err) {
-      console.error("Pipeline request failed:", err);
-    } finally {
-      setLoading(false);
+      const res = await fetch(`http://localhost:8000/api/intake/greeting?language=${language}`);
+      let greetingAudioUrl: string | null = null;
+      if (res.ok) {
+        const data = await res.json();
+        greetingAudioUrl = data.audio_url;
+      }
+
+      setConversation([{ role: "assistant", content: promptText, audioUrl: greetingAudioUrl }]);
+      if (greetingAudioUrl) {
+        playAudio(greetingAudioUrl);
+      }
+    } catch (e) {
+      console.error("Failed to load greeting audio:", e);
+      setConversation([{ role: "assistant", content: promptText }]);
     }
   };
 
-  const jumpToTime = (entity: ClinicalEntity) => {
-    if (!wavesurfer.current) return;
-    setActiveEntity(entity);
-    wavesurfer.current.setTime(entity.audio_start);
-    wavesurfer.current.play();
+  const startRecording = async () => {
+    audioChunksRef.current = [];
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      
+      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
+        ? "audio/webm;codecs=opus"
+        : MediaRecorder.isTypeSupported("audio/mp4")
+        ? "audio/mp4"
+        : "audio/webm";
+
+      const mediaRecorder = new MediaRecorder(stream, { mimeType });
+      mediaRecorderRef.current = mediaRecorder;
+
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
+        await submitTurn(audioBlob);
+        stream.getTracks().forEach((track) => track.stop());
+      };
+
+      mediaRecorder.start();
+      setIsRecording(true);
+    } catch (err) {
+      console.error(err);
+      alert("Microphone access is required. Please check permissions.");
+    }
+  };
+
+  const stopRecording = () => {
+    if (mediaRecorderRef.current && isRecording) {
+      mediaRecorderRef.current.stop();
+      setIsRecording(false);
+    }
+  };
+
+  const finalizeSession = (sid: string, onDone?: () => void) => {
+    fetch("http://localhost:8000/api/intake/finalize", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sid }),
+    })
+      .catch((err) => console.error("Session finalize failed:", err))
+      .finally(() => onDone?.());
+  };
+
+  const submitTurn = async (audioBlob: Blob) => {
+    setIsProcessing(true);
+    const formData = new FormData();
+    formData.append("file", audioBlob, "voice_turn.webm");
+    formData.append("language", language);
+    formData.append("session_id", sessionId);
+
+    try {
+      const res = await fetch("http://localhost:8000/api/intake/turn", {
+        method: "POST",
+        body: formData,
+      });
+
+      if (!res.ok) throw new Error("Turn failed.");
+
+      const data = await res.json();
+
+      if (data.immediate_safety_risk && data.crisis_resource) {
+        setCrisisHalt(data.crisis_resource);
+        setConversation((prev) => [
+          ...prev,
+          { role: "user", content: data.user_transcript },
+          { role: "assistant", content: data.assistant_reply, audioUrl: data.audio_url },
+        ]);
+        if (data.audio_url) playAudio(data.audio_url);
+        finalizeSession(sessionId);
+        return;
+      }
+
+      setConversation((prev) => [
+        ...prev,
+        { role: "user", content: data.user_transcript },
+        { role: "assistant", content: data.assistant_reply, audioUrl: data.audio_url },
+      ]);
+
+      if (data.audio_url) {
+        playAudio(data.audio_url);
+      }
+
+      if (data.session_complete) {
+        setIsFinalizing(true);
+        finalizeSession(sessionId, () => {
+          setSessionCompleted(true);
+          setIsFinalizing(false);
+        });
+      }
+    } catch (err) {
+      console.error(err);
+      alert("Error sending response. Please try speaking again.");
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   return (
-    <main className="min-vh-screen bg-slate-950 text-slate-100 p-8">
-      <div className="max-w-4xl mx-auto space-y-6">
-        <header className="border-b border-slate-800 pb-4">
-          <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
-            Clinical Voice Intake Dashboard
-          </h1>
-          <p className="text-sm text-slate-400">
-            Multilingual ASR, 4P Clinical Formulation & Audio Sync
-          </p>
-        </header>
-
-        {/* Audio Waveform Section */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-6 space-y-4">
-          <div className="flex items-center justify-between">
-            <input
-              type="file"
-              accept="audio/*"
-              onChange={handleAudioUpload}
-              className="text-sm text-slate-400 file:mr-4 file:py-2 file:px-4 file:rounded-md file:border-0 file:text-sm file:font-semibold file:bg-slate-800 file:text-slate-200 hover:file:bg-slate-700 cursor-pointer"
-            />
+    <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+      <div className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-xl">
+        
+        {!started ? (
+          <div className="space-y-5 text-center py-6">
+            <h1 className="text-xl font-bold text-white">Multilingual Voice Screening</h1>
+            <p className="text-xs text-slate-400">Select your preferred language for the intake dialogue:</p>
+            <div className="grid grid-cols-2 gap-3 max-w-xs mx-auto">
+              {[
+                { code: "en", label: "English" },
+                { code: "hi", label: "हिन्दी (Hindi)" },
+                { code: "ar", label: "العربية (Arabic)" },
+                { code: "fil", label: "Tagalog" },
+              ].map((lang) => (
+                <button
+                  key={lang.code}
+                  onClick={() => setLanguage(lang.code)}
+                  className={`p-3 rounded-xl border text-sm font-semibold transition ${
+                    language === lang.code ? "border-sky-500 bg-sky-500/10 text-white" : "border-slate-800 bg-slate-950 text-slate-400"
+                  }`}
+                >
+                  {lang.label}
+                </button>
+              ))}
+            </div>
             <button
-              onClick={processAudio}
-              disabled={!file || loading}
-              className="px-4 py-2 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-sm font-medium rounded-md transition"
+              onClick={startSession}
+              className="px-6 py-2.5 bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium rounded-xl transition"
             >
-              {loading ? "Processing Intake..." : "Analyze Audio"}
+              Start Consultation
             </button>
           </div>
-
-          <div ref={waveformRef} className="w-full py-2" />
-
-          <div className="flex items-center gap-3 pt-2">
-            <button
-              onClick={() => wavesurfer.current?.playPause()}
-              disabled={!file}
-              className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white disabled:opacity-40"
-            >
-              {isPlaying ? <Pause size={18} /> : <Play size={18} />}
-            </button>
-            <span className="text-xs text-slate-400">
-              Click any entity card below to seek the audio directly to that phrase.
-            </span>
-          </div>
-        </div>
-
-        {/* Crisis Safety Banner */}
-        {data?.immediate_safety_risk && (
-          <div className="flex items-center gap-3 p-4 bg-red-950/60 border border-red-500/50 rounded-lg text-red-200">
-            <AlertTriangle className="text-red-400 shrink-0" size={20} />
-            <div>
-              <p className="text-sm font-semibold">Immediate Safety Risk Flagged</p>
-              <p className="text-xs text-red-300">
-                Deterministic regex or clinical extractor flagged urgent crisis markers.
+        ) : crisisHalt ? (
+          <div className="space-y-6 py-4 text-center">
+            <div className="p-4 bg-red-950/60 border border-red-500/40 rounded-2xl space-y-3">
+              <ShieldAlert className="text-red-400 mx-auto" size={40} />
+              <h2 className="text-lg font-bold text-white">We Want to Keep You Safe</h2>
+              <p className="text-xs text-red-200 leading-relaxed">{crisisHalt.spoken_message}</p>
+            </div>
+            <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl space-y-2">
+              <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Direct Assistance</span>
+              <p className="text-base font-bold text-sky-400 flex items-center justify-center gap-2">
+                <PhoneCall size={18} /> {crisisHalt.helpline_name}: {crisisHalt.helpline_number}
               </p>
+              <p className="text-[11px] text-slate-500">Free, confidential support is available 24 hours a day, 7 days a week.</p>
             </div>
           </div>
-        )}
-
-        {/* Results Overview */}
-        {data && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            <div className="md:col-span-1 bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-3">
-              <h2 className="text-xs font-semibold uppercase text-slate-400 tracking-wider">
-                Intake Metadata
-              </h2>
-              <div className="text-sm space-y-2">
-                <p>
-                  <span className="text-slate-500">Language:</span>{" "}
-                  <span className="font-mono text-sky-400 uppercase">{data.detected_language}</span>
-                </p>
-                <div>
-                  <span className="text-slate-500 block mb-1">Transcript:</span>
-                  <p className="text-xs text-slate-300 bg-slate-950 p-2.5 rounded border border-slate-800/80 leading-relaxed">
-                    {data.transcript}
-                  </p>
+        ) : sessionCompleted ? (
+          <div className="text-center py-8 space-y-3">
+            <CheckCircle2 className="text-emerald-400 mx-auto" size={48} />
+            <h2 className="text-lg font-bold text-white">Intake Complete</h2>
+            <p className="text-xs text-slate-400">Thank you for sharing. Your responses have been securely submitted to your healthcare team.</p>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div className="h-80 overflow-y-auto space-y-3 pr-2 text-xs">
+              {conversation.map((msg, i) => (
+                <div
+                  key={i}
+                  className={`p-3.5 rounded-xl max-w-[85%] leading-relaxed flex flex-col gap-2 ${
+                    msg.role === "assistant"
+                      ? "bg-slate-800 text-slate-200 self-start"
+                      : "bg-sky-600 text-white ml-auto"
+                  }`}
+                >
+                  <div>{msg.content}</div>
+                  
+                  {/* Inline Audio Pill Button on Assistant Bubbles */}
+                  {msg.role === "assistant" && msg.audioUrl && (
+                    <button
+                      onClick={() => playAudio(msg.audioUrl!)}
+                      className={`self-start flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition ${
+                        currentlyPlayingUrl === msg.audioUrl
+                          ? "bg-sky-500/20 border-sky-400 text-sky-300 animate-pulse"
+                          : "bg-slate-900/60 border-slate-700 hover:border-sky-500 text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      <Volume2 size={13} />
+                      {currentlyPlayingUrl === msg.audioUrl ? "Playing..." : "Play Voice"}
+                    </button>
+                  )}
                 </div>
-              </div>
+              ))}
+              {isProcessing && (
+                <div className="flex items-center gap-2 text-slate-400 italic text-[11px]">
+                  <Loader2 className="animate-spin" size={14} /> Processing audio...
+                </div>
+              )}
             </div>
 
-            {/* Extracted 4P Entities */}
-            <div className="md:col-span-2 space-y-3">
-              <h2 className="text-xs font-semibold uppercase text-slate-400 tracking-wider">
-                Extracted Clinical Formulations ({data.entities.length})
-              </h2>
-
-              <div className="space-y-3">
-                {data.entities.map((entity, idx) => (
-                  <div
-                    key={idx}
-                    onClick={() => jumpToTime(entity)}
-                    className={`cursor-pointer p-4 rounded-xl border transition hover:border-slate-600 ${
-                      FACTOR_COLORS[entity.four_p_factor] || "border-slate-800 bg-slate-900"
-                    } ${activeEntity === entity ? "ring-2 ring-sky-400" : ""}`}
-                  >
-                    <div className="flex items-center justify-between mb-1.5">
-                      <span className="text-xs font-bold uppercase tracking-wider">
-                        {entity.four_p_factor} • {entity.symptom_domain}
-                      </span>
-                      <span className="text-xs flex items-center gap-1 text-slate-400">
-                        <Clock size={12} />
-                        {entity.audio_start}s - {entity.audio_end}s
-                      </span>
-                    </div>
-                    <p className="text-sm font-medium text-white mb-0.5">
-                      "{entity.verbatim_native_text}"
-                    </p>
-                    <p className="text-xs text-slate-300 italic">
-                      Gloss: {entity.english_translation}
-                    </p>
-                  </div>
-                ))}
-              </div>
+            <div className="border-t border-slate-800 pt-4 flex flex-col items-center gap-2">
+              {!isRecording ? (
+                <button
+                  onClick={startRecording}
+                  disabled={isProcessing || isFinalizing}
+                  className="flex items-center gap-2 px-6 py-2.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 text-white font-medium rounded-full text-xs shadow-lg transition"
+                >
+                  <Mic size={16} /> Press to Respond
+                </button>
+              ) : (
+                <button
+                  onClick={stopRecording}
+                  className="flex items-center gap-2 px-6 py-2.5 bg-red-600 hover:bg-red-500 text-white font-medium rounded-full text-xs animate-pulse shadow-lg transition"
+                >
+                  <Square size={16} /> Stop Recording
+                </button>
+              )}
             </div>
           </div>
         )}
