@@ -1,88 +1,74 @@
 import os
 import time
-import asyncio
+import re
 import logging
+import asyncio
+import tempfile
 import soundfile as sf
-import edge_tts
-import numpy as np
-
-# Defensively allow pickle loading for Kokoro's voice embedding dictionary
-_orig_load = np.load
-def _safe_load(*args, **kwargs):
-    kwargs["allow_pickle"] = True
-    return _orig_load(*args, **kwargs)
-np.load = _safe_load
-
 from kokoro_onnx import Kokoro
+import edge_tts
 
 log = logging.getLogger("tts")
 
-CACHE_DIR = "/tmp/tts_cache"
+# Use OS-native temporary directory (resolves cleanly on both Windows and Linux)
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "tts_cache")
 os.makedirs(CACHE_DIR, exist_ok=True)
 
-VOICES_DIR = "assets/voices"
-KOKORO_MODEL = os.path.join(VOICES_DIR, "kokoro-v0_19.onnx")
-KOKORO_VOICES = os.path.join(VOICES_DIR, "voices.bin")
+MODEL_PATH = os.path.join("assets", "voices", "kokoro-v0_19.onnx")
+VOICES_PATH = os.path.join("assets", "voices", "voices.bin")
 
-# Selected American Voice: "af_bella" (Bella) or "am_michael" (Michael)
-KOKORO_VOICE_NAME = "af_bella"
+kokoro: Kokoro | None = None
+try:
+    if os.path.exists(MODEL_PATH) and os.path.exists(VOICES_PATH):
+        kokoro = Kokoro(MODEL_PATH, VOICES_PATH)
+        log.info("Initialized local Kokoro ONNX TTS engine.")
+    else:
+        log.warning("Kokoro voice models not found at %s. Falling back to Edge-TTS.", MODEL_PATH)
+except Exception as e:
+    log.warning("Failed to initialize Kokoro ONNX: %s. Using Edge-TTS fallback.", e)
 
-# Cloud neural fallback voices for multilingual clinical intake
-CLOUD_VOICES = {
-    "en": "en-US-JennyNeural",
-    "hi": "hi-IN-MadhurNeural",
-    "fil": "fil-PH-AngeloNeural",
-    "tl": "fil-PH-AngeloNeural",
-    "ar": "ar-SA-HamedNeural"
-}
+def _prepare_clinical_prosody_text(text: str) -> str:
+    """Inserts conversational breathing pauses for natural clinical delivery."""
+    cleaned = text.strip()
+    cleaned = re.sub(r'(\w)\.\s+', r'\1... ', cleaned)
+    cleaned = re.sub(r'(\w)—(\w)', r'\1, \2', cleaned)
+    return cleaned
 
-_kokoro_instance: Kokoro | None = None
-
-def get_kokoro_engine() -> Kokoro | None:
-    """Loads Kokoro-82M ONNX model into memory if binary assets exist on disk."""
-    global _kokoro_instance
-    if _kokoro_instance is None:
-        if os.path.exists(KOKORO_MODEL) and os.path.exists(KOKORO_VOICES):
-            log.info("Loading local Kokoro-82M ONNX engine with %s...", KOKORO_VOICES)
-            _kokoro_instance = Kokoro(KOKORO_MODEL, KOKORO_VOICES)
-        else:
-            log.warning("Kokoro model files not found in %s. English will use Edge-TTS.", VOICES_DIR)
-    return _kokoro_instance
-
-def _synthesize_kokoro_sync(engine: Kokoro, text: str, voice_name: str, filepath: str):
-    """Synchronous inference saving directly to standard 16-bit PCM WAV."""
-    samples, sample_rate = engine.create(
-        text,
-        voice=voice_name,
-        speed=1.0,
-        lang="en-us"
-    )
-    sf.write(filepath, samples, sample_rate, subtype="PCM_16")
-
-async def synthesize_voice_reply(text: str, language: str) -> str:
-    """Synthesizes clinical speech via local Kokoro (English) or Edge-TTS (multilingual)."""
+async def synthesize_voice_reply(text: str, language: str = "en") -> str:
+    """
+    Synthesizes speech with therapeutic pacing.
+    - English: Local Kokoro-82M (voice: af_bella, speed: 0.92 for warm clinical grounding).
+    - Hindi/Arabic/Tagalog: High-fidelity Edge-TTS neural models with calibrated rate.
+    """
+    safe_text = _prepare_clinical_prosody_text(text)
     timestamp = int(time.time() * 1000)
+    out_file = os.path.join(CACHE_DIR, f"reply_{language}_{timestamp}.wav")
 
-    # 1. Local Kokoro-82M for American English
-    if language == "en":
-        engine = get_kokoro_engine()
-        if engine:
-            filename = f"reply_en_{timestamp}.wav"
-            filepath = os.path.join(CACHE_DIR, filename)
-            try:
-                await asyncio.to_thread(_synthesize_kokoro_sync, engine, text, KOKORO_VOICE_NAME, filepath)
-                if os.path.exists(filepath) and os.path.getsize(filepath) > 44:
-                    return filepath
-            except Exception:
-                log.exception("Local Kokoro synthesis failed. Falling back to Edge-TTS.")
-                if os.path.exists(filepath):
-                    os.remove(filepath)
+    # Local Kokoro path for English
+    if language == "en" and kokoro is not None:
+        try:
+            samples, sample_rate = await asyncio.to_thread(
+                kokoro.create,
+                safe_text,
+                voice="af_bella",
+                speed=0.92,
+                lang="en-us"
+            )
+            await asyncio.to_thread(sf.write, out_file, samples, sample_rate)
+            return out_file
+        except Exception:
+            log.exception("Local Kokoro synthesis failed. Falling back to Edge-TTS.")
 
-    # 2. Cloud Fallback for Hindi, Arabic, Tagalog (or Kokoro error)
-    voice_code = CLOUD_VOICES.get(language, CLOUD_VOICES.get("fil" if language == "tl" else "en", "en-US-JennyNeural"))
-    filename = f"reply_{language}_{timestamp}.mp3"
-    filepath = os.path.join(CACHE_DIR, filename)
+    # Edge-TTS Multilingual fallback engine
+    voice_map = {
+        "en": "en-US-JennyNeural",
+        "hi": "hi-IN-SwaraNeural",
+        "ar": "ar-SA-ZariyahNeural",
+        "fil": "fil-PH-BlessicaNeural",
+    }
+    selected_voice = voice_map.get(language, "en-US-JennyNeural")
+    out_mp3 = os.path.join(CACHE_DIR, f"reply_{language}_{timestamp}.mp3")
 
-    communicate = edge_tts.Communicate(text, voice_code)
-    await communicate.save(filepath)
-    return filepath
+    communicate = edge_tts.Communicate(safe_text, selected_voice, rate="-8%", pitch="-2Hz")
+    await communicate.save(out_mp3)
+    return out_mp3

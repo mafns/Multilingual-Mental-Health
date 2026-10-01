@@ -5,6 +5,21 @@ SymptomSeverityLevel = Literal["low", "moderate", "severe"]
 SafetyRiskLevel = Literal["none", "review", "urgent"]
 TABSCluster = Literal["trauma_stressor", "affect_mood", "behavior_coping", "somatic"]
 
+class ProsodyTelemetry(BaseModel):
+    duration_s: float = 0.0
+    speech_duration_s: float = 0.0
+    pause_duration_s: float = 0.0
+    pause_ratio: float = 0.0
+    pause_count: int = 0
+    words_per_minute: float = 0.0
+    articulation_wpm: float = 0.0
+    f0_mean_hz: float = 0.0
+    f0_std_hz: float = 0.0
+    pitch_cov_percent: float = 0.0
+    flat_affect_detected: bool = False
+    psychomotor_retardation_risk: bool = False
+    clinical_insights: List[str] = []
+
 class ExtractedClinicalEntity(BaseModel):
     verbatim_quote: str = Field(..., description="Exact substring spoken by the patient without modification")
     english_translation: str = Field(..., description="English gloss or semantic translation")
@@ -15,6 +30,8 @@ class ExtractedClinicalEntity(BaseModel):
     safety_risk: SafetyRiskLevel = Field(..., description="Independent assessment of harm or crisis potential")
     idiom_id: Optional[str] = Field(None, description="Matching lexicon ID if this stems from a cultural idiom")
     contextual_justification: str = Field(..., description="Linguistic assessment distinguishing true distress from hyperbole")
+    guideline_id: str = Field(..., description="Canonical ID of cited clinical guideline")
+    evidence_citation: str = Field(..., description="Specific diagnostic criteria or literature excerpt validating this classification")
 
 class EvaluatorPayload(BaseModel):
     summary_narrative: str = Field(..., description="Clinical synthesis of patient state")
@@ -32,6 +49,8 @@ class ClinicalFlag(BaseModel):
     verbatim_quote: str
     english_translation: str
     contextual_justification: str
+    guideline_id: str
+    evidence_citation: str
     audio_start: float = 0.0
     audio_end: float = 0.0
     verified_in_audio: bool = False
@@ -52,6 +71,7 @@ class IntakeSessionSummary(BaseModel):
     words: List[WordTimestamp] = []
     ranked_flags: List[ClinicalFlag]
     audio_url: Optional[str] = None
+    prosody: Optional[ProsodyTelemetry] = None
 
 class ClinicianReviewSubmission(BaseModel):
     session_id: str
