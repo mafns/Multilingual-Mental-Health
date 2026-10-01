@@ -1,137 +1,172 @@
 import os
-from typing import List, Dict, Any
+import logging
+from typing import List, Dict, Any, Optional
+from pydantic import BaseModel, Field
 from openai import OpenAI
 import instructor
-from pydantic import BaseModel, Field
+
+log = logging.getLogger("interviewer")
 
 client = instructor.from_openai(
     OpenAI(base_url="http://localhost:11434/v1", api_key="ollama"),
     mode=instructor.Mode.JSON
 )
 
-# Deterministic screening items mapped across 4 clinical domains
-QUESTION_BANK = {
+# TABS Clinical Formulation Sequence
+TABS_FLOW = {
+    "q1_affect": "q2_trauma",
+    "q2_trauma": "q3_behavior",
+    "q3_behavior": "q4_somatics",
+    "q4_somatics": "complete"
+}
+
+DOMAIN_CLINICAL_OBJECTIVES = {
     "q1_affect": {
-        "en": "Over the past two weeks, have you been bothered by feeling down, depressed, or hopeless?",
-        "hi": "क्या पिछले दो हफ्तों में आप उदास, निराश या परेशान महसूस कर रहे हैं?",
-        "ar": "خلال الأسبوعين الماضيين، هل شعرت بالإحباط أو الاكتئاب أو فقدان الأمل؟",
-        "tl": "Nitong nakaraang dalawang linggo, nakaramdam ka ba ng labis na kalungkutan, kawalan ng pag-asa, o depresyon?"
+        "focus": "Affect & Mood Regulation",
+        "clinical_goal": "Explore persistent emotional tone, feelings of emptiness, or loss of interest/vitality over recent weeks."
     },
-    "q2_anxiety": {
-        "en": "Have you been feeling nervous, anxious, or on edge, or unable to stop worrying?",
-        "hi": "क्या आपको घबराहट, बेचैनी या लगातार चिंता महसूस हो रही है जिसे आप रोक नहीं पा रहे?",
-        "ar": "هل كنت تشعر بالتوتر أو القلق الشديد أو عدم القدرة على إيقاف القلق؟",
-        "tl": "Madalas ka bang makaramdam ng matinding kaba, pagkabalisa, o hindi mapigilang pag-aalala?"
+    "q2_trauma": {
+        "focus": "Stressors & Precipitating Events",
+        "clinical_goal": "Bridge from their mood to explore acute external pressures, sudden changes, or unresolved experiences."
     },
     "q3_behavior": {
-        "en": "Have you noticed changes in your sleep, appetite, or interest in things you usually enjoy?",
-        "hi": "क्या आपकी नींद, भूख या पसंदीदा गतिविधियों में कोई बड़ा बदलाव आया है?",
-        "ar": "هل لاحظت أي تغييرات في نومك، شهيتك، أو فقدان الاهتمام بالأشياء التي تستمتع بها عادة؟",
-        "tl": "Napansin mo ba ang pagbabago sa iyong pagtulog, gana kumain, o kawalan ng gana sa mga bagay na dati mong kinahihiligan?"
+        "focus": "Coping Mechanisms & Functional Rhythms",
+        "clinical_goal": "Assess survival routines: sleep architecture disruptions, appetite shifts, and social withdrawal."
     },
     "q4_somatics": {
-        "en": "Have you experienced physical symptoms like unexplained tension, rapid heartbeat, or exhaustion?",
-        "hi": "क्या आपने शरीर में भारीपन, दिल का तेजी से धड़कना या अत्यधिक थकान जैसे शारीरिक लक्षण महसूस किए हैं?",
-        "ar": "هل واجهت أعراضاً جسدية مثل ضيق التنفس، تسارع ضربات القلب، أو التعب الشديد بدون سبب واضح؟",
-        "tl": "Nakaranas ka ba ng paninikip ng dibdib, mabilis na tibok ng puso, o labis na pagkapagod nang walang malinaw na dahilan?"
+        "focus": "Somatic Expressions & Physical Burden",
+        "clinical_goal": "Inquire about bodily manifestations of distress: chest tightness, tension headaches, exhaustion, or racing heart."
     }
 }
 
-STATE_SEQUENCE = ["q1_affect", "q2_anxiety", "q3_behavior", "q4_somatics", "complete"]
-
-class TurnAnalysis(BaseModel):
-    is_sufficient: bool = Field(..., description="True if patient provided a meaningful response to the clinical focus area")
-    empathic_acknowledgment: str = Field(..., description="A short, warm 1-sentence acknowledgment in the patient's language")
-    probing_question: str = Field("", description="Follow-up question if response was evasive, ambiguous, or incomplete")
-
-def _bank_lang(language: str) -> str:
-    """Normalizes the canonical schema code ('fil') to Question Bank lookup key ('tl')."""
-    return "tl" if language in ["fil", "tl"] else language
-
-def generate_next_intake_question(
-    history: List[dict],
-    current_state: str,
-    language: str
-) -> Dict[str, Any]:
-    
-    if current_state not in STATE_SEQUENCE or current_state == "complete":
-        return {
-            "assistant_reply": "Thank you for completing this intake. Your responses have been documented for review.",
-            "next_state": "complete",
-            "use_static_audio": False,
-            "session_complete": True
-        }
-
-    # Evaluate completeness of user's last response using Qwen 2.5 3B
-    last_user_message = history[-1]["content"] if history else ""
-    bank_key = _bank_lang(language)
-    current_anchor_text = QUESTION_BANK[current_state].get(bank_key, QUESTION_BANK[current_state]["en"])
-
-    prompt = f"""
-You are conducting a clinical intake.
-Focus Question: "{current_anchor_text}"
-Patient's Spoken Response: "{last_user_message}"
-Language Code: {language}
-
-Task:
-1. Determine if the patient answered the question (is_sufficient).
-2. Write a brief, supportive 1-sentence acknowledgment (empathic_acknowledgment) in {language}.
-3. If insufficient, write a gentle clarification question (probing_question) in {language}.
-"""
-
-    analysis = client.chat.completions.create(
-        model="qwen2.5:3b",
-        response_model=TurnAnalysis,
-        temperature=0.0,
-        max_tokens=80,  # Clamps output generation to ~150ms
-        messages=[
-            {"role": "system", "content": "You are a clinical intake assistant. Output strictly structured JSON."},
-            {"role": "user", "content": prompt}
-        ]
+class CoTherapistTurn(BaseModel):
+    is_sufficient: bool = Field(
+        ...,
+        description="True if the patient shared any authentic thought, feeling, or symptom. False only if completely empty or hostile refusal."
+    )
+    clinical_reflection: str = Field(
+        ...,
+        description="1 short clause reflecting the emotional core or bodily reality the patient shared, without robotic platitudes."
+    )
+    conversational_turn: str = Field(
+        ...,
+        description="The complete spoken therapeutic response. Must seamlessly integrate reflection and inquiry into one natural spoken paragraph."
     )
 
-    curr_idx = STATE_SEQUENCE.index(current_state)
+CO_THERAPIST_SYSTEM_PROMPT = """
+You are a warm, highly perceptive psychiatric clinical interviewer conducting an intake evaluation.
+Your goal is to conduct an assessment that feels like a compassionate conversation with a human therapist—grounded, unhurried, and attentive.
 
-    if analysis.is_sufficient:
-        next_state = STATE_SEQUENCE[curr_idx + 1]
-        
-        if next_state == "complete":
-            closing_statements = {
-                "en": "Thank you for sharing. We have gathered enough information for your initial intake.",
-                "hi": "अपनी बात साझा करने के लिए धन्यवाद। हमने प्रारंभिक समीक्षा के लिए आवश्यक जानकारी दर्ज कर ली है।",
-                "ar": "شكراً لمشاركتك. لقد قمنا بتسجيل المعلومات الكافية للمراجعة الطبية الأولية.",
-                "fil": "Salamat sa iyong pagbabahagi. Naitala na namin ang mga kailangang impormasyon para sa iyong pagsusuri."
-            }
-            reply = f"{analysis.empathic_acknowledgment} {closing_statements.get(language, closing_statements['en'])}"
-            return {
-                "assistant_reply": reply,
-                "next_state": "complete",
-                "use_static_audio": False,
-                "session_complete": True
-            }
+CLINICAL GUIDELINES:
+1. NEVER use canned boilerplate phrases like:
+   - "Thank you for sharing that with me."
+   - "I understand how difficult that is."
+   - "That must be hard."
+2. PRACTICE ACTIVE REFLECTION: Mirror the patient's specific emotional weight, somatic burden, or exhaustion in a grounded tone.
+3. SEAMLESS BRIDGING: Use what the patient shared as a natural bridge to explore the next clinical objective.
+4. ONE THOUGHTFUL QUESTION: End with a single, open, conversational inquiry. Never ask multi-part questions.
+5. KEEP IT SPOKEN & NATURAL: Write exactly how a seasoned clinician speaks out loud—calm, warm, concise (2 to 3 sentences maximum).
+"""
 
-        # Transition to next anchor question
-        next_anchor_text = QUESTION_BANK[next_state].get(bank_key, QUESTION_BANK[next_state]["en"])
-        combined_reply = f"{analysis.empathic_acknowledgment} {next_anchor_text}"
-        
-        # Audio assets are saved using the canonical 'fil' identifier
-        static_audio_file = f"{next_state}_{language}.mp3"
-        static_audio_path = os.path.join("assets/audio", static_audio_file)
-        has_static_file = os.path.exists(static_audio_path)
+def generate_next_intake_question(
+    dialogue_history: List[dict],
+    current_state: str,
+    language: str = "en",
+    retry_count: int = 0
+) -> Dict[str, Any]:
+    """Generates an integrated conversational turn using active clinical listening."""
+    if current_state not in TABS_FLOW:
+        return _generate_intake_closure(language)
 
-        return {
-            "assistant_reply": combined_reply,
-            "next_state": next_state,
-            "use_static_audio": has_static_file,
-            "static_audio_file": static_audio_file if has_static_file else None,
-            "session_complete": False
+    last_user_utterance = dialogue_history[-1]["content"] if dialogue_history else ""
+    domain_info = DOMAIN_CLINICAL_OBJECTIVES.get(current_state, DOMAIN_CLINICAL_OBJECTIVES["q1_affect"])
+    next_domain_key = TABS_FLOW.get(current_state, "complete")
+    next_domain_info = DOMAIN_CLINICAL_OBJECTIVES.get(next_domain_key)
+
+    user_prompt = f"""
+Language: {language}
+Current Assessment Phase: {domain_info['focus']}
+Next Target Phase: {next_domain_info['focus'] if next_domain_info else 'Intake Conclusion'}
+Next Clinical Goal: {next_domain_info['clinical_goal'] if next_domain_info else 'Synthesize and close'}
+
+Patient's latest words:
+"{last_user_utterance}"
+
+Instructions:
+1. Determine if the patient provided meaningful insight (is_sufficient = true).
+2. If sufficient (or retry count >= 1), bridge naturally from their disclosure to explore the NEXT TARGET PHASE.
+3. If insufficient and retry == 0, formulate a gentle, non-judgmental clarification within the current phase.
+4. Produce the entire spoken utterance as conversational_turn in {language}. Keep it to 2-3 sentences.
+"""
+
+    try:
+        response = client.chat.completions.create(
+            model="qwen2.5:3b",
+            response_model=CoTherapistTurn,
+            temperature=0.3,
+            max_tokens=150,
+            messages=[
+                {"role": "system", "content": CO_THERAPIST_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt}
+            ]
+        )
+    except Exception:
+        log.exception("Co-therapist LLM generation failed. Using clinical fallback.")
+        return _fallback_co_therapist_turn(current_state, language)
+
+    should_advance = response.is_sufficient or (retry_count >= 1)
+    next_state = TABS_FLOW[current_state] if should_advance else current_state
+
+    if next_state == "complete":
+        return _generate_intake_closure(language, prefix_reflection=response.clinical_reflection)
+
+    return {
+        "assistant_reply": response.conversational_turn.strip(),
+        "next_state": next_state,
+        "session_complete": False,
+        "use_static_audio": False
+    }
+
+def _generate_intake_closure(language: str, prefix_reflection: str = "") -> Dict[str, Any]:
+    closings = {
+        "en": "I appreciate you opening up about what you've been carrying. I have gathered everything we need for now, and our clinical team will review your intake carefully.",
+        "hi": "आपने जो कुछ साझा किया है, उसके लिए धन्यवाद। मैंने आपकी सभी बातें नोट कर ली हैं और हमारी क्लिनिकल टीम इसका ध्यानपूर्वक मूल्यांकन करेगी।",
+        "ar": "أقدر لك مشاركتك لهذه المشاعر. لقد سجلت كل ما نحتاجه الآن، وسيقوم فريقنا الطبي بمراجعة تقييمك بعناية.",
+        "fil": "Salamat sa pagbabahagi ng iyong pinagdadaanan. Naitala ko na ang lahat ng kinakailangan, at masusing susuriin ito ng aming clinical team."
+    }
+    msg = closings.get(language, closings["en"])
+    if prefix_reflection:
+        msg = f"{prefix_reflection}. {msg}"
+
+    return {
+        "assistant_reply": msg,
+        "next_state": "complete",
+        "session_complete": True,
+        "use_static_audio": False
+    }
+
+def _fallback_co_therapist_turn(current_state: str, language: str) -> Dict[str, Any]:
+    fallbacks = {
+        "q1_affect": {
+            "en": "It sounds like things have been feeling quite heavy lately. Alongside that, have there been sudden changes or outside pressures adding to that weight?",
+            "hi": "ऐसा लगता है कि हाल ही में चीज़ें काफ़ी भारी महसूस हो रही हैं। इसके साथ ही, क्या कोई अचानक आए तनाव या दबाव भी बढ़ रहे हैं?",
+        },
+        "q2_trauma": {
+            "en": "That gives me a clearer picture of what's been piling up. When stress reaches that point, how is your day-to-day coping—especially sleep and energy?",
+            "hi": "यह समझने में मदद करता है कि क्या परेशान कर रहा है। जब इतना तनाव होता है, तो आपकी नींद और रोज़मर्रा की दिनचर्या पर क्या असर पड़ रहा है?",
+        },
+        "q3_behavior": {
+            "en": "Coping with that day after day takes a real toll. Are you feeling that stress in your body as well, like chest tightness, aches, or physical tension?",
+            "hi": "रोज़ाना इस तनाव को झेलना आसान नहीं होता। क्या आप अपने शरीर में भी कोई तकलीफ़ महसूस कर रहे हैं, जैसे सीने में भारीपन या दर्द?",
         }
-    else:
-        # Clarification probe (remains on current state)
-        probe_reply = f"{analysis.empathic_acknowledgment} {analysis.probing_question}".strip()
-        return {
-            "assistant_reply": probe_reply,
-            "next_state": current_state,
-            "use_static_audio": False,
-            "session_complete": False
-        }
+    }
+    state_dict = fallbacks.get(current_state, fallbacks["q1_affect"])
+    reply = state_dict.get(language, state_dict["en"])
+    next_state = TABS_FLOW.get(current_state, "complete")
+
+    return {
+        "assistant_reply": reply,
+        "next_state": next_state,
+        "session_complete": (next_state == "complete"),
+        "use_static_audio": False
+    }

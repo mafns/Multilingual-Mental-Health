@@ -6,15 +6,16 @@ import glob
 import subprocess
 import asyncio
 import logging
+import tempfile
 from datetime import datetime
 from typing import Dict, Any, List
 
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-
+from app.prosody import analyze_audio_prosody
 from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinician
-from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission
+from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
 from app.asr import transcribe_turn
 from app.crisis import assess_crisis
 from app.interviewer import generate_next_intake_question
@@ -26,7 +27,6 @@ app = FastAPI(title="Clinical Voice Intake Platform")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("intake")
 
-# Allow both localhost and 127.0.0.1 to prevent browser CORS drops
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
@@ -34,6 +34,16 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+CACHE_DIR = os.path.join(tempfile.gettempdir(), "tts_cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
+
+STORAGE_DIR = os.path.join("storage", "sessions")
+os.makedirs(STORAGE_DIR, exist_ok=True)
+SESSIONS_LOG_PATH = "sessions_store.jsonl"
+FEEDBACK_LOG_PATH = "training_data_log.jsonl"
+
+SERVER_SESSIONS: Dict[str, Dict[str, Any]] = {}
 
 @app.on_event("startup")
 async def _warn_if_clinician_token_is_generated():
@@ -46,7 +56,6 @@ async def _warn_if_clinician_token_is_generated():
         )
 
 async def _safe_tts(text: str, language: str) -> str | None:
-    """Synthesizes speech without letting TTS failures block response delivery."""
     try:
         path = await synthesize_voice_reply(text, language)
         log.info("TTS generated successfully for lang=%s: %s", language, path)
@@ -55,22 +64,13 @@ async def _safe_tts(text: str, language: str) -> str | None:
         log.exception("TTS synthesis failed for language=%s; falling back to text-only", language)
         return None
 
-STORAGE_DIR = "storage/sessions"
-os.makedirs(STORAGE_DIR, exist_ok=True)
-SESSIONS_LOG_PATH = "sessions_store.jsonl"
-FEEDBACK_LOG_PATH = "training_data_log.jsonl"
-
-SERVER_SESSIONS: Dict[str, Dict[str, Any]] = {}
-
 def validate_session_id(sid: str) -> str:
-    """Blocks directory traversal and enforces canonical session formatting."""
     if not sid or not re.match(r"^SES-[A-Za-z0-9_-]{6,36}$", sid):
         raise HTTPException(status_code=400, detail="Invalid session identifier structure.")
     return sid
 
 @app.get("/api/intake/greeting")
 async def get_greeting_audio(language: str = "en"):
-    """Synthesizes speech for the initial consultation greeting."""
     prompts = {
         "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
         "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
@@ -104,7 +104,8 @@ async def handle_intake_turn(
             "turn_records": [],
             "immediate_safety_risk": False,
             "cumulative_duration_s": 0.0,
-            "current_state": "q1_affect"
+            "current_state": "q1_affect",
+            "state_retries": 0
         }
 
     session_state = SERVER_SESSIONS[sid]
@@ -123,7 +124,7 @@ async def handle_intake_turn(
             raise HTTPException(status_code=400, detail="No speech detected.")
         have_transcript = True
 
-        # Safety Check First
+        # Deterministic Crisis Triage Check
         risk_level, emergency_resource = assess_crisis(user_transcript, language)
 
         if risk_level == "crisis":
@@ -145,26 +146,32 @@ async def handle_intake_turn(
                 "tabs_focus": "crisis_halt"
             }
 
-        # Conversational Question Loop
+        # Co-Therapist Question Loop
         session_state["history"].append({"role": "user", "content": user_transcript})
-        
+
         turn_result = await asyncio.to_thread(
-            generate_next_intake_question, 
-            session_state["history"], 
+            generate_next_intake_question,
+            session_state["history"],
             session_state["current_state"],
-            language
+            language,
+            session_state.get("state_retries", 0)
         )
-        
+
         assistant_reply = turn_result["assistant_reply"]
-        session_state["current_state"] = turn_result.get("next_state", "complete")
+        next_state = turn_result.get("next_state", "complete")
+
+        # Repetition Guard Tracking
+        if next_state != session_state["current_state"]:
+            session_state["state_retries"] = 0
+        else:
+            session_state["state_retries"] = session_state.get("state_retries", 0) + 1
+
+        session_state["current_state"] = next_state
         session_state["history"].append({"role": "assistant", "content": assistant_reply})
 
-        if turn_result.get("use_static_audio"):
-            static_filename = turn_result["static_audio_file"]
-            audio_url = f"http://localhost:8000/api/static_audio/{static_filename}"
-        else:
-            audio_path = await _safe_tts(assistant_reply, language)
-            audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
+        # Dynamic synthesis preserves voice consistency across turns
+        audio_path = await _safe_tts(assistant_reply, language)
+        audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
 
         asr_res["cumulative_offset_s"] = session_state["cumulative_duration_s"]
         session_state["cumulative_duration_s"] += asr_res["duration_s"]
@@ -194,14 +201,16 @@ async def finalize_session(payload: dict):
     session_state = SERVER_SESSIONS[sid]
     session_dir = os.path.join(STORAGE_DIR, sid)
 
-    turn_files = sorted(glob.glob(f"{session_dir}/turn_*.webm"))
+    turn_files = sorted(glob.glob(os.path.join(session_dir, "turn_*.webm")))
     master_path = os.path.join(session_dir, "master.mp3")
 
     if turn_files:
         concat_txt = os.path.join(session_dir, "concat.txt")
-        with open(concat_txt, "w") as f:
+        with open(concat_txt, "w", encoding="utf-8") as f:
             for tf in turn_files:
-                f.write(f"file '{os.path.abspath(tf)}'\n")
+                # Windows path normalization: convert backslashes to forward slashes for FFmpeg
+                clean_path = os.path.abspath(tf).replace("\\", "/")
+                f.write(f"file '{clean_path}'\n")
 
         try:
             await asyncio.to_thread(
@@ -222,6 +231,12 @@ async def finalize_session(payload: dict):
         language=session_state["language"],
         immediate_risk=session_state["immediate_safety_risk"]
     )
+
+    # Extract Acoustic Prosody Telemetry
+    word_count = len(summary.transcript.split()) if summary.transcript else 0
+    if os.path.exists(master_path):
+        prosody_dict = await asyncio.to_thread(analyze_audio_prosody, master_path, word_count)
+        summary.prosody = ProsodyTelemetry(**prosody_dict)
 
     with open(SESSIONS_LOG_PATH, "a", encoding="utf-8") as f:
         f.write(summary.model_dump_json() + "\n")
@@ -260,20 +275,12 @@ async def list_clinician_queue(_: str = Depends(require_clinician)):
 @app.get("/api/audio/{filename}")
 async def get_cached_tts_audio(filename: str):
     safe_filename = os.path.basename(filename)
-    path = f"/tmp/tts_cache/{safe_filename}"
+    path = os.path.join(CACHE_DIR, safe_filename)
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Cached audio clip not found.")
-    
+
     media_type = "audio/wav" if safe_filename.endswith(".wav") else "audio/mpeg"
     return FileResponse(path, media_type=media_type)
-
-@app.get("/api/static_audio/{filename}")
-async def get_static_audio(filename: str):
-    safe_filename = os.path.basename(filename)
-    path = os.path.join("assets/audio", safe_filename)
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Static audio file not found.")
-    return FileResponse(path, media_type="audio/mpeg")
 
 @app.post("/api/clinician/review")
 async def record_clinician_calibration(review: ClinicianReviewSubmission, _: str = Depends(require_clinician)):

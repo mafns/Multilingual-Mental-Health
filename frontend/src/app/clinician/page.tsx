@@ -1,21 +1,37 @@
 "use client";
 
-import React, { useEffect, useRef, useState } from "react";
-import WaveSurfer from "wavesurfer.js";
-import RegionsPlugin from "wavesurfer.js/dist/plugins/regions.esm.js";
-import { Play, Pause, CheckCircle2, XCircle, ShieldAlert, RefreshCw, FileText } from "lucide-react";
+import React, { useState, useEffect } from "react";
+
+interface ProsodyTelemetry {
+  duration_s: number;
+  speech_duration_s: number;
+  pause_duration_s: number;
+  pause_ratio: number;
+  pause_count: number;
+  words_per_minute: number;
+  articulation_wpm: number;
+  f0_mean_hz: number;
+  f0_std_hz: number;
+  pitch_cov_percent: number;
+  flat_affect_detected: boolean;
+  psychomotor_retardation_risk: boolean;
+  clinical_insights: string[];
+}
 
 interface ClinicalFlag {
   flag_id: string;
+  turn_idx?: number;
   symptom_severity: "low" | "moderate" | "severe";
   safety_risk: "none" | "review" | "urgent";
   cluster: string;
   four_p_factor: string;
-  idiom_id?: string | null;
-  idiom_gloss?: string | null;
+  idiom_id?: string;
+  idiom_gloss?: string;
   verbatim_quote: string;
   english_translation: string;
   contextual_justification: string;
+  guideline_id: string;
+  evidence_citation: string;
   audio_start: number;
   audio_end: number;
   verified_in_audio: boolean;
@@ -30,370 +46,239 @@ interface IntakeSessionSummary {
   transcript: string;
   ranked_flags: ClinicalFlag[];
   audio_url?: string;
+  prosody?: ProsodyTelemetry;
 }
 
-const RISK_COLORS: Record<string, string> = {
-  urgent: "rgba(239, 68, 68, 0.4)",  // Red
-  review: "rgba(249, 115, 22, 0.35)", // Orange
-  none: "rgba(100, 116, 139, 0.25)",  // Slate
-};
-
 export default function ClinicianDashboard() {
-  const AUTH_HEADER = {
-    "Authorization": `Bearer ${process.env.NEXT_PUBLIC_CLINICIAN_TOKEN || "SlX-Bbf_wCTJeDiQwU2HI6w55kLWiiSe"}`
-  };
+  const [sessions, setSessions] = useState<string[]>([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string>("");
+  const [sessionData, setSessionData] = useState<IntakeSessionSummary | null>(null);
+  const [loading, setLoading] = useState<boolean>(false);
 
-  const [sessions, setSessions] = useState<IntakeSessionSummary[]>([]);
-  const [selectedSession, setSelectedSession] = useState<IntakeSessionSummary | null>(null);
-  const [selectedFlag, setSelectedFlag] = useState<ClinicalFlag | null>(null);
-  const [isPlaying, setIsPlaying] = useState(false);
-  const [notes, setNotes] = useState("");
-  
-  // Split calibration states
-  const [revisedSymptomSeverity, setRevisedSymptomSeverity] = useState<string>("moderate");
-  const [revisedSafetyRisk, setRevisedSafetyRisk] = useState<string>("none");
+  useEffect(() => {
+    fetchSessions();
+  }, []);
 
-  const waveformRef = useRef<HTMLDivElement>(null);
-  const wavesurfer = useRef<WaveSurfer | null>(null);
-  const regionsPlugin = useRef<any>(null);
-
-  const loadSessions = async () => {
+  const fetchSessions = async () => {
     try {
-      const res = await fetch("http://localhost:8000/api/clinician/sessions", {
-        headers: { ...AUTH_HEADER }
-      });
+      const res = await fetch("http://localhost:8000/api/sessions");
       if (res.ok) {
         const data = await res.json();
-        setSessions(data);
-        if (data.length > 0 && !selectedSession) {
-          handleSelectSession(data[0]);
+        setSessions(data.sessions || []);
+        if (data.sessions?.length > 0 && !selectedSessionId) {
+          loadSession(data.sessions[0]);
         }
       }
     } catch (e) {
-      console.error(e);
+      console.error("Failed to load sessions:", e);
     }
   };
 
-  useEffect(() => {
-    loadSessions();
-  }, []);
-
-  useEffect(() => {
-    if (!waveformRef.current) return;
-    const wsRegions = RegionsPlugin.create();
-    regionsPlugin.current = wsRegions;
-
-    wavesurfer.current = WaveSurfer.create({
-      container: waveformRef.current,
-      waveColor: "#334155",
-      progressColor: "#ef4444",
-      cursorColor: "#f8fafc",
-      barWidth: 2,
-      barGap: 3,
-      height: 64,
-      plugins: [wsRegions],
-    });
-
-    wavesurfer.current.on("play", () => setIsPlaying(true));
-    wavesurfer.current.on("pause", () => setIsPlaying(false));
-
-    return () => {
-      wavesurfer.current?.destroy();
-    };
-  }, []);
-
-  const handleSelectSession = (s: IntakeSessionSummary) => {
-    setSelectedSession(s);
-    setSelectedFlag(s.ranked_flags[0] || null);
-    if (s.ranked_flags[0]) {
-      setRevisedSymptomSeverity(s.ranked_flags[0].symptom_severity);
-      setRevisedSafetyRisk(s.ranked_flags[0].safety_risk);
-    }
-
-    if (regionsPlugin.current) {
-      regionsPlugin.current.clearRegions();
-    }
-
-    if (wavesurfer.current) {
-      if (s.audio_url) {
-        fetch(s.audio_url, { headers: { ...AUTH_HEADER } })
-          .then((response) => {
-            if (!response.ok) throw new Error("Unauthorized or audio missing");
-            return response.blob();
-          })
-          .then((blob) => {
-            const objectUrl = URL.createObjectURL(blob);
-            wavesurfer.current?.load(objectUrl);
-            wavesurfer.current?.once("ready", () => {
-              s.ranked_flags.forEach((flag) => {
-                if (flag.verified_in_audio && flag.audio_end > flag.audio_start) {
-                  // Color regions primarily by Safety Risk, defaulting to a softer blue if 'none'
-                  regionsPlugin.current.addRegion({
-                    id: flag.flag_id,
-                    start: flag.audio_start,
-                    end: flag.audio_end,
-                    color: RISK_COLORS[flag.safety_risk] || "rgba(56, 189, 248, 0.25)",
-                    drag: false,
-                    resize: false,
-                  });
-                }
-              });
-            });
-          })
-          .catch((err) => console.error("Audio load failed:", err));
-      } else {
-        wavesurfer.current.empty();
+  const loadSession = async (id: string) => {
+    setLoading(true);
+    setSelectedSessionId(id);
+    try {
+      const res = await fetch(`http://localhost:8000/api/sessions/${id}`);
+      if (res.ok) {
+        const data = await res.json();
+        setSessionData(data);
       }
+    } catch (e) {
+      console.error("Error loading session:", e);
+    } finally {
+      setLoading(false);
     }
-  };
-
-  const jumpToFlag = (flag: ClinicalFlag) => {
-    setSelectedFlag(flag);
-    setRevisedSymptomSeverity(flag.symptom_severity);
-    setRevisedSafetyRisk(flag.safety_risk);
-    if (wavesurfer.current && flag.verified_in_audio) {
-      wavesurfer.current.setTime(flag.audio_start);
-      wavesurfer.current.play();
-    }
-  };
-
-  const submitCalibration = async (warranted: boolean) => {
-    if (!selectedFlag || !selectedSession) return;
-    await fetch("http://localhost:8000/api/clinician/review", {
-      method: "POST",
-      headers: { 
-        "Content-Type": "application/json",
-        ...AUTH_HEADER 
-      },
-      body: JSON.stringify({
-        session_id: selectedSession.session_id,
-        flag_id: selectedFlag.flag_id,
-        is_warranted: warranted,
-        revised_symptom_severity: revisedSymptomSeverity,
-        revised_safety_risk: revisedSafetyRisk,
-        clinician_notes: notes,
-      }),
-    });
-    setNotes("");
-    alert(`Evaluation recorded for ${selectedFlag.flag_id}`);
   };
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 p-6">
+    <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
       <div className="max-w-7xl mx-auto space-y-6">
-        <header className="flex justify-between items-center border-b border-slate-800 pb-4">
+        {/* Header */}
+        <header className="flex flex-col md:flex-row md:items-center justify-between pb-6 border-b border-slate-800 gap-4">
           <div>
-            <h1 className="text-xl font-bold flex items-center gap-2">
-              <ShieldAlert className="text-red-400" size={22} /> Clinician Intake Audit & Calibration
+            <h1 className="text-2xl font-bold tracking-tight text-white flex items-center gap-2">
+              <span className="w-3 h-3 rounded-full bg-teal-400"></span>
+              Clinical Audit & Telemetry Dashboard
             </h1>
-            <p className="text-xs text-slate-400">Severity-ranked intake triage with verified acoustic alignment</p>
+            <p className="text-sm text-slate-400 mt-1">
+              Grounded Evidence Review • Cross-Cultural Idioms • Acoustic Vocal Biomarkers
+            </p>
           </div>
-          <button onClick={loadSessions} className="flex items-center gap-1 text-xs bg-slate-800 px-3 py-1.5 rounded hover:bg-slate-700">
-            <RefreshCw size={13} /> Refresh
-          </button>
+
+          <div className="flex items-center gap-3">
+            <label className="text-xs uppercase font-medium text-slate-400">Session:</label>
+            <select
+              value={selectedSessionId}
+              onChange={(e) => loadSession(e.target.value)}
+              className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-400"
+            >
+              {sessions.map((s) => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
         </header>
 
-        {/* Audio Waveform View */}
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-2">
-          <div className="flex justify-between text-xs text-slate-400 font-mono">
-            <span>Waveform Timeline</span>
-            {selectedFlag && (
-              <span className="text-sky-400">
-                {selectedFlag.verified_in_audio
-                  ? `Active Interval: ${selectedFlag.audio_start}s - ${selectedFlag.audio_end}s`
-                  : "Flag unverified in audio alignment"}
-              </span>
-            )}
-          </div>
-          <div ref={waveformRef} />
-          <div className="pt-2">
-            <button
-              onClick={() => wavesurfer.current?.playPause()}
-              className="p-2 bg-slate-800 rounded text-white hover:bg-slate-700"
-            >
-              {isPlaying ? <Pause size={14} /> : <Play size={14} />}
-            </button>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
-          {/* Triage Queue */}
-          <div className="lg:col-span-1 space-y-2">
-            <h2 className="text-xs font-semibold uppercase text-slate-400">Queue ({sessions.length})</h2>
-            {sessions.map((s) => (
-              <div
-                key={s.session_id}
-                onClick={() => handleSelectSession(s)}
-                className={`p-3 rounded-xl border cursor-pointer text-xs transition ${
-                  selectedSession?.session_id === s.session_id ? "border-sky-500 bg-sky-500/10" : "border-slate-800 bg-slate-900"
-                }`}
-              >
-                <div className="flex justify-between font-mono font-bold mb-1">
-                  <span>{s.session_id}</span>
-                  <span className="uppercase text-[10px] bg-slate-800 px-1 rounded">{s.patient_language}</span>
+        {loading ? (
+          <div className="py-20 text-center text-slate-400 animate-pulse">Loading clinical session telemetry...</div>
+        ) : sessionData ? (
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            
+            {/* Left 2 Cols: Summary, Transcript & Acoustic Telemetry */}
+            <div className="lg:col-span-2 space-y-6">
+              
+              {/* Clinical Narrative Card */}
+              <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 shadow-sm">
+                <h2 className="text-xs uppercase font-bold tracking-wider text-teal-400 mb-2">Diagnostic Synthesis</h2>
+                <p className="text-sm text-slate-300 leading-relaxed">{sessionData.summary_narrative}</p>
+                <div className="mt-4 flex gap-4 text-xs text-slate-400 border-t border-slate-800/80 pt-3">
+                  <span>Language: <strong className="text-slate-200">{sessionData.patient_language.toUpperCase()}</strong></span>
+                  <span>Turns: <strong className="text-slate-200">{sessionData.total_turns}</strong></span>
+                  <span>Immediate Risk: <strong className={sessionData.immediate_safety_risk ? "text-rose-400" : "text-emerald-400"}>
+                    {sessionData.immediate_safety_risk ? "CRITICAL TRIGGERED" : "CLEAR"}
+                  </strong></span>
                 </div>
-                {s.immediate_safety_risk && (
-                  <span className="inline-block text-[10px] font-bold text-red-400 bg-red-950 px-1.5 py-0.5 rounded border border-red-500/40">
-                    CRISIS FLAG
-                  </span>
-                )}
-                <span className="text-slate-400 block mt-1">{s.ranked_flags.length} extracted flags</span>
-              </div>
-            ))}
-          </div>
+              </section>
 
-          {/* Transcript & Clinical Narrative */}
-          <div className="lg:col-span-2 space-y-4">
-            {selectedSession && (
-              <>
-                <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-2 text-xs">
-                  <span className="font-semibold uppercase text-slate-400">Provider Narrative</span>
-                  <p className="text-slate-300 leading-relaxed">{selectedSession.summary_narrative}</p>
-                </div>
-
-                <div className="bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-2 text-xs">
-                  <span className="font-semibold uppercase text-slate-400 flex items-center gap-1">
-                    <FileText size={13} /> Full Spoken Transcript
-                  </span>
-                  <p className="text-slate-300 bg-slate-950 p-3 rounded border border-slate-800 leading-relaxed font-sans select-text">
-                    {selectedSession.transcript}
-                  </p>
-                </div>
-
-                <div className="space-y-2">
-                  <h2 className="text-xs font-semibold uppercase text-slate-400">Ranked Clinical Flags ({selectedSession.ranked_flags.length})</h2>
-                  {selectedSession.ranked_flags.map((flag) => (
-                    <div
-                      key={flag.flag_id}
-                      onClick={() => jumpToFlag(flag)}
-                      className={`p-3.5 rounded-xl border text-xs cursor-pointer transition space-y-2 ${
-                        selectedFlag?.flag_id === flag.flag_id
-                          ? "border-sky-400 bg-slate-800/90 shadow-md"
-                          : "border-slate-800 bg-slate-900 hover:border-slate-700"
-                      }`}
-                    >
-                      {/* Flag Header: Two-Axis Severity */}
-                      <div className="flex justify-between items-center font-bold uppercase text-[11px]">
-                        <div className="flex items-center gap-2">
-                          <span className={
-                            flag.safety_risk === "urgent" ? "text-red-400" :
-                            flag.safety_risk === "review" ? "text-orange-400" :
-                            "text-slate-400"
-                          }>
-                            RISK: {flag.safety_risk} 
-                          </span>
-                          <span className="text-slate-600">|</span>
-                          <span className={
-                            flag.symptom_severity === "severe" ? "text-amber-400" : "text-slate-400"
-                          }>
-                            SEV: {flag.symptom_severity}
-                          </span>
-                        </div>
-                        <span className="font-mono text-slate-500 text-[10px]">
-                          {flag.verified_in_audio ? `${flag.audio_start}s - ${flag.audio_end}s` : "Unverified"}
+              {/* Acoustic Prosody Telemetry Card */}
+              {sessionData.prosody && (
+                <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 shadow-sm space-y-4">
+                  <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
+                    <h2 className="text-xs uppercase font-bold tracking-wider text-teal-400 flex items-center gap-2">
+                      <span>🎙️</span> Acoustic Prosody Biomarkers
+                    </h2>
+                    <div className="flex gap-2">
+                      {sessionData.prosody.flat_affect_detected && (
+                        <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                          ⚠️ Blunted / Flat Affect
                         </span>
-                      </div>
-
-                      {/* Domain and Factor tags */}
-                      <div className="text-[10px] font-mono text-sky-200/60 uppercase">
-                        {flag.cluster} ({flag.four_p_factor})
-                      </div>
-
-                      {/* Verbatim Patient Quote & Translation */}
-                      <div>
-                        <p className="font-medium text-white text-sm">"{flag.verbatim_quote}"</p>
-                        <p className="text-slate-400 italic text-[11px]">Gloss: {flag.english_translation}</p>
-                      </div>
-
-                      {/* Cultural Idiom Box */}
-                      {flag.idiom_gloss && (
-                        <div className="bg-purple-950/30 border border-purple-800/40 rounded-lg p-2 text-[11px] text-purple-200 space-y-0.5 mt-2">
-                          <span className="font-semibold text-purple-300 block text-[10px] uppercase tracking-wider">
-                            Cultural Lexicon Match: {flag.idiom_id}
-                          </span>
-                          <p className="leading-snug text-purple-200/90">{flag.idiom_gloss}</p>
-                        </div>
                       )}
-
-                      {/* Clinical Justification */}
-                      <p className="text-slate-400 text-[11px] border-t border-slate-800 pt-1.5 leading-relaxed mt-2">
-                        {flag.contextual_justification}
-                      </p>
+                      {sessionData.prosody.psychomotor_retardation_risk && (
+                        <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                          ⏱️ Psychomotor Slowing
+                        </span>
+                      )}
+                      {!sessionData.prosody.flat_affect_detected && !sessionData.prosody.psychomotor_retardation_risk && (
+                        <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                          ✓ Normal Vocal Dynamics
+                        </span>
+                      )}
                     </div>
-                  ))}
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* Clinician Ground Truth Panel */}
-          <div className="lg:col-span-1 bg-slate-900 border border-slate-800 p-4 rounded-xl space-y-3 text-xs">
-            <h2 className="font-semibold uppercase text-slate-400">Ground Truth Calibration</h2>
-            {selectedFlag ? (
-              <div className="space-y-4">
-                <div>
-                  <label className="text-slate-400 block mb-1">Target Flag</label>
-                  <p className="font-mono text-sky-400">{selectedFlag.flag_id}</p>
-                </div>
-                
-                <div className="space-y-2 border-l-2 border-slate-800 pl-2">
-                  <div>
-                    <label className="text-slate-400 block mb-1">Calibrate Safety Risk</label>
-                    <select
-                      value={revisedSafetyRisk}
-                      onChange={(e) => setRevisedSafetyRisk(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 p-1.5 rounded text-slate-200"
-                    >
-                      <option value="urgent">Urgent</option>
-                      <option value="review">Review</option>
-                      <option value="none">None</option>
-                    </select>
                   </div>
-                  <div>
-                    <label className="text-slate-400 block mb-1">Calibrate Symptom Severity</label>
-                    <select
-                      value={revisedSymptomSeverity}
-                      onChange={(e) => setRevisedSymptomSeverity(e.target.value)}
-                      className="w-full bg-slate-950 border border-slate-800 p-1.5 rounded text-slate-200"
-                    >
-                      <option value="severe">Severe</option>
-                      <option value="moderate">Moderate</option>
-                      <option value="low">Low</option>
-                    </select>
-                  </div>
-                </div>
 
-                <div>
-                  <label className="text-slate-400 block mb-1">Clinical Notes</label>
-                  <textarea
-                    rows={3}
-                    value={notes}
-                    onChange={(e) => setNotes(e.target.value)}
-                    placeholder="Document justification for changes..."
-                    className="w-full bg-slate-950 border border-slate-800 p-2 rounded text-slate-200"
-                  />
+                  {/* 4 Metric Tiles */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                      <span className="text-[10px] text-slate-400 uppercase font-medium">Pitch Variability</span>
+                      <p className="text-lg font-bold text-white mt-1">±{sessionData.prosody.f0_std_hz} <span className="text-xs font-normal text-slate-400">Hz</span></p>
+                      <span className="text-[11px] text-slate-500">Mean: {sessionData.prosody.f0_mean_hz} Hz</span>
+                    </div>
+
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                      <span className="text-[10px] text-slate-400 uppercase font-medium">Speech Rate</span>
+                      <p className="text-lg font-bold text-white mt-1">{sessionData.prosody.words_per_minute} <span className="text-xs font-normal text-slate-400">WPM</span></p>
+                      <span className="text-[11px] text-slate-500">Artic: {sessionData.prosody.articulation_wpm} WPM</span>
+                    </div>
+
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                      <span className="text-[10px] text-slate-400 uppercase font-medium">Pause Ratio</span>
+                      <p className="text-lg font-bold text-white mt-1">{Math.round(sessionData.prosody.pause_ratio * 100)}%</p>
+                      <span className="text-[11px] text-slate-500">{sessionData.prosody.pause_duration_s}s total pause</span>
+                    </div>
+
+                    <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
+                      <span className="text-[10px] text-slate-400 uppercase font-medium">Hesitation Latency</span>
+                      <p className="text-lg font-bold text-white mt-1">{sessionData.prosody.pause_count} <span className="text-xs font-normal text-slate-400">pauses</span></p>
+                      <span className="text-[11px] text-slate-500">&gt;350ms duration</span>
+                    </div>
+                  </div>
+
+                  {/* Insights Bullet points */}
+                  <div className="bg-slate-950/40 rounded-lg p-3 border border-slate-800/60">
+                    <h3 className="text-[11px] font-semibold text-slate-400 uppercase mb-1">Clinical Acoustic Observations:</h3>
+                    <ul className="text-xs text-slate-300 space-y-1 list-disc list-inside">
+                      {sessionData.prosody.clinical_insights.map((insight, idx) => (
+                        <li key={idx}>{insight}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </section>
+              )}
+
+              {/* Full Transcript */}
+              <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 shadow-sm">
+                <h2 className="text-xs uppercase font-bold tracking-wider text-slate-400 mb-3">Verbatim Intake Transcript</h2>
+                <div className="p-3 bg-slate-950/70 border border-slate-800/80 rounded-lg text-sm text-slate-300 font-mono leading-relaxed">
+                  {sessionData.transcript || "No transcript recorded for this session."}
                 </div>
-                
-                <div className="grid grid-cols-2 gap-2 pt-2">
-                  <button
-                    onClick={() => submitCalibration(true)}
-                    className="py-1.5 bg-emerald-600 hover:bg-emerald-500 rounded text-white font-medium flex items-center justify-center gap-1"
+              </section>
+            </div>
+
+            {/* Right 1 Col: Evidence-Grounded Clinical Flags */}
+            <div className="space-y-4">
+              <h2 className="text-xs uppercase font-bold tracking-wider text-slate-400">
+                Extracted Clinical Flags ({sessionData.ranked_flags.length})
+              </h2>
+
+              <div className="space-y-3">
+                {sessionData.ranked_flags.map((flag) => (
+                  <div
+                    key={flag.flag_id}
+                    className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 space-y-2.5 shadow-sm hover:border-slate-700 transition"
                   >
-                    <CheckCircle2 size={13} /> Warranted
-                  </button>
-                  <button
-                    onClick={() => submitCalibration(false)}
-                    className="py-1.5 bg-red-600/80 hover:bg-red-600 rounded text-white font-medium flex items-center justify-center gap-1"
-                  >
-                    <XCircle size={13} /> Dismiss
-                  </button>
-                </div>
+                    {/* Header Badges */}
+                    <div className="flex items-center justify-between">
+                      <span className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${
+                        flag.safety_risk === "urgent" ? "bg-rose-500/20 text-rose-300 border border-rose-500/30" :
+                        flag.safety_risk === "review" ? "bg-amber-500/20 text-amber-300 border border-amber-500/30" :
+                        "bg-slate-800 text-slate-400"
+                      }`}>
+                        Risk: {flag.safety_risk}
+                      </span>
+                      <span className={`px-2 py-0.5 rounded text-[11px] font-semibold uppercase ${
+                        flag.symptom_severity === "severe" ? "bg-rose-900/30 text-rose-400" :
+                        flag.symptom_severity === "moderate" ? "bg-amber-900/30 text-amber-400" :
+                        "bg-slate-800 text-slate-300"
+                      }`}>
+                        Sev: {flag.symptom_severity}
+                      </span>
+                    </div>
+
+                    {/* Verbatim Quote */}
+                    <blockquote className="border-l-2 border-teal-500 pl-3 text-xs italic text-slate-200">
+                      &ldquo;{flag.verbatim_quote}&rdquo;
+                    </blockquote>
+
+                    {/* Translation & Cultural Formulation */}
+                    {flag.english_translation !== flag.verbatim_quote && (
+                      <p className="text-[11px] text-slate-400">
+                        <strong className="text-slate-300">Gloss:</strong> {flag.english_translation}
+                      </p>
+                    )}
+
+                    {/* 4P Formulation & Cluster */}
+                    <div className="flex gap-2 text-[10px] text-slate-400">
+                      <span className="bg-slate-800 px-1.5 py-0.5 rounded uppercase">{flag.four_p_factor}</span>
+                      <span className="bg-slate-800 px-1.5 py-0.5 rounded uppercase">{flag.cluster}</span>
+                    </div>
+
+                    {/* Evidence & Guideline Grounding */}
+                    <div className="border-t border-slate-800/80 pt-2 text-[11px] space-y-1">
+                      <div className="flex items-center gap-1.5 text-teal-400 font-mono text-[10px]">
+                        <span>📜</span>
+                        <strong>{flag.guideline_id}</strong>
+                      </div>
+                      <p className="text-slate-400 text-[10px] leading-normal">{flag.evidence_citation}</p>
+                    </div>
+                  </div>
+                ))}
               </div>
-            ) : (
-              <p className="text-slate-500">Select a flag from the center column to verify.</p>
-            )}
+            </div>
+
           </div>
-        </div>
+        ) : (
+          <div className="py-20 text-center text-slate-500">No active session found. Complete an intake consultation to view telemetry.</div>
+        )}
       </div>
     </main>
   );

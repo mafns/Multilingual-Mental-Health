@@ -5,6 +5,7 @@ from typing import List, Dict, Any
 from app.schemas import EvaluatorPayload, IntakeSessionSummary, ClinicalFlag
 from app.align import align_quote_to_audio
 from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, IDIOM_LEXICON
+from app.knowledge_base import search_clinical_evidence, format_evidence_for_prompt
 
 client = instructor.from_openai(
     OpenAI(base_url="http://localhost:11434/v1", api_key="ollama"),
@@ -13,12 +14,12 @@ client = instructor.from_openai(
 
 EVALUATOR_SYSTEM_PROMPT = """
 You are a senior clinical psychiatrist auditing a psychiatric voice intake.
-Your objective is to map spoken patient responses into a Biopsychosocial 4P Formulation and extract actionable clinical entities.
+Your objective is to map spoken patient responses into a Biopsychosocial 4P Formulation and extract actionable clinical entities grounded in formal evidence.
 
 ### TWO-AXIS SEVERITY SCORING
 You must evaluate every entity on TWO independent axes:
-1. symptom_severity (low, moderate, severe): How much does this condition impair the patient's functioning?
-2. safety_risk (none, review, urgent): Is there a risk of self-harm, passive death wish, or crisis? (Note: A patient can have 'severe' insomnia but 'none' for safety_risk).
+1. symptom_severity (low, moderate, severe): How much does this condition impair functioning?
+2. safety_risk (none, review, urgent): Is there a risk of self-harm, passive death wish, or crisis?
 
 ### THE 4P FORMULATION FRAMEWORK
 - PREDISPOSING: Historical vulnerabilities (past trauma, chronic illness).
@@ -26,10 +27,10 @@ You must evaluate every entity on TWO independent axes:
 - PERPETUATING: Factors maintaining distress (insomnia, social withdrawal).
 - PROTECTIVE: Strengths and supports (family, faith, positive coping).
 
-### CULTURAL IDIOM GROUNDING
-Use the RETRIEVED IDIOM LEXICON to guide your evaluation:
-1. If an utterance matches 'hyperbole', do NOT flag it as 'urgent' safety_risk.
-2. If an utterance matches a somatic distress idiom, map it to its stated clinical domain.
+### EVIDENCE-BASED CITATION REQUIREMENT
+You MUST ground every entity using the RETRIEVED CLINICAL GUIDELINES provided in the user prompt:
+- guideline_id: Must match the canonical ID of the supporting guideline (e.g., DSM5-MDD-CRIT-A, CSSRS-LVL-1-PASSIVE, CROSS-CULT-SOMATIZATION).
+- evidence_citation: Cite the specific criterion or phrasing from the guideline justifying your severity and risk assignment.
 """
 
 def evaluate_intake_session(
@@ -42,8 +43,12 @@ def evaluate_intake_session(
 
     patient_text = " ".join(t.get("text", "") for t in turn_records)
     
+    # 1. Retrieve Lexicon & Vector Evidence
     relevant_idioms = retrieve_relevant_idioms(patient_text, language)
     lexicon_guide = format_lexicon_for_prompt(relevant_idioms)
+
+    evidence_hits = search_clinical_evidence(patient_text, top_k=4)
+    evidence_guide = format_evidence_for_prompt(evidence_hits)
 
     formatted_dialogue = "\n".join(
         f"[{m['role'].upper()}]: {m['content']}" for m in dialogue_history
@@ -52,8 +57,11 @@ def evaluate_intake_session(
     user_prompt = f"""
 Language: {language}
 
-RETRIEVED IDIOM LEXICON FOR THIS DIALOGUE:
+RETRIEVED CULTURAL IDIOM LEXICON:
 {lexicon_guide}
+
+RETRIEVED CLINICAL GUIDELINES & RESEARCH:
+{evidence_guide}
 
 FULL DIALOGUE TRANSCRIPT:
 {formatted_dialogue}
@@ -75,7 +83,7 @@ FULL DIALOGUE TRANSCRIPT:
     for idx, ent in enumerate(payload.entities):
         alignment = align_quote_to_audio(ent.verbatim_quote, turn_records)
 
-        # Deterministic tier-1 safety bypass overrides the LLM's safety_risk assessment
+        # Deterministic tier-1 safety bypass overrides LLM safety_risk
         if immediate_risk and ent.symptom_domain == "risk":
             final_risk = "urgent"
         else:
@@ -93,12 +101,14 @@ FULL DIALOGUE TRANSCRIPT:
             verbatim_quote=ent.verbatim_quote,
             english_translation=ent.english_translation,
             contextual_justification=ent.contextual_justification,
+            guideline_id=ent.guideline_id,
+            evidence_citation=ent.evidence_citation,
             audio_start=alignment["audio_start"],
             audio_end=alignment["audio_end"],
             verified_in_audio=alignment["verified"]
         ))
 
-    # Sort flags primarily by Safety Risk, secondarily by Symptom Severity
+    # Two-Axis Sorting: Safety Risk > Symptom Severity
     risk_order = {"urgent": 0, "review": 1, "none": 2}
     sev_order = {"severe": 0, "moderate": 1, "low": 2}
     ranked_flags.sort(key=lambda f: (risk_order.get(f.safety_risk, 3), sev_order.get(f.symptom_severity, 3)))

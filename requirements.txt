@@ -1,0 +1,25 @@
+# Web Framework & API Server
+fastapi>=0.110.0
+uvicorn[standard]>=0.28.0
+python-multipart>=0.0.9
+pydantic>=2.6.0
+
+# LLM Orchestration & Structured Schema Enforcement
+openai>=1.14.0
+instructor>=1.0.0
+
+# ASR (Automated Speech Recognition)
+faster-whisper>=1.0.0
+
+# Text-To-Speech (Local Kokoro Engine & Cloud Edge-TTS)
+kokoro-onnx>=0.3.0
+soundfile>=0.12.1
+edge-tts>=6.1.10
+numpy>=1.26.0
+
+# Acoustic Biomarkers & Prosody Extraction
+librosa>=0.10.1
+
+# Offline RAG & Vector Database
+qdrant-client>=1.10.0
+fastembed>=0.3.0
