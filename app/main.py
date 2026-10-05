@@ -21,6 +21,7 @@ from app.crisis import assess_crisis
 from app.interviewer import generate_next_intake_question
 from app.evaluator import evaluate_intake_session
 from app.tts import synthesize_voice_reply
+from app.session_store import SQLiteSessionStore
 
 app = FastAPI(title="Clinical Voice Intake Platform")
 
@@ -43,7 +44,9 @@ os.makedirs(STORAGE_DIR, exist_ok=True)
 SESSIONS_LOG_PATH = "sessions_store.jsonl"
 FEEDBACK_LOG_PATH = "training_data_log.jsonl"
 
-SERVER_SESSIONS: Dict[str, Dict[str, Any]] = {}
+# Session state lives in SQLite (storage/sessions.db) so it survives backend restarts.
+# Reads return a copy, so handlers must write the updated state back before returning.
+SERVER_SESSIONS = SQLiteSessionStore()
 
 @app.on_event("startup")
 async def _warn_if_clinician_token_is_generated():
@@ -134,6 +137,7 @@ async def handle_intake_turn(
             spoken_script = emergency_resource["spoken_message"]
             audio_path = await _safe_tts(spoken_script, language)
             audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
+            SERVER_SESSIONS[sid] = session_state
 
             return {
                 "session_id": sid,
@@ -176,6 +180,7 @@ async def handle_intake_turn(
         asr_res["cumulative_offset_s"] = session_state["cumulative_duration_s"]
         session_state["cumulative_duration_s"] += asr_res["duration_s"]
         session_state["turn_records"].append(asr_res)
+        SERVER_SESSIONS[sid] = session_state
 
         return {
             "session_id": sid,

@@ -42,6 +42,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                     immediate_safety_risk INTEGER NOT NULL DEFAULT 0,
                     cumulative_duration_s REAL NOT NULL DEFAULT 0.0,
                     current_state TEXT NOT NULL DEFAULT 'q1_affect',
+                    state_retries INTEGER NOT NULL DEFAULT 0,
                     recording_consent INTEGER NOT NULL DEFAULT 1,
                     ai_consent INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
@@ -49,6 +50,12 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                 );
                 """
             )
+            # Databases created before state_retries existed need the column added.
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+            if "state_retries" not in columns:
+                conn.execute(
+                    "ALTER TABLE sessions ADD COLUMN state_retries INTEGER NOT NULL DEFAULT 0"
+                )
             conn.commit()
 
     def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
@@ -61,6 +68,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
             "immediate_safety_risk": bool(row["immediate_safety_risk"]),
             "cumulative_duration_s": float(row["cumulative_duration_s"]),
             "current_state": row["current_state"],
+            "state_retries": int(row["state_retries"]),
             "recording_consent": bool(row["recording_consent"]),
             "ai_consent": bool(row["ai_consent"]),
             "created_at": row["created_at"],
@@ -86,6 +94,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
         immediate_safety_risk = 1 if value.get("immediate_safety_risk") else 0
         cumulative_duration_s = float(value.get("cumulative_duration_s", 0.0))
         current_state = value.get("current_state", "q1_affect")
+        state_retries = int(value.get("state_retries", 0))
         recording_consent = 1 if value.get("recording_consent", True) else 0
         ai_consent = 1 if value.get("ai_consent", True) else 0
 
@@ -101,8 +110,8 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                 INSERT INTO sessions (
                     session_id, language, region, history, turn_records,
                     immediate_safety_risk, cumulative_duration_s, current_state,
-                    recording_consent, ai_consent, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state_retries, recording_consent, ai_consent, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     language = excluded.language,
                     region = excluded.region,
@@ -111,6 +120,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                     immediate_safety_risk = excluded.immediate_safety_risk,
                     cumulative_duration_s = excluded.cumulative_duration_s,
                     current_state = excluded.current_state,
+                    state_retries = excluded.state_retries,
                     recording_consent = excluded.recording_consent,
                     ai_consent = excluded.ai_consent,
                     updated_at = excluded.updated_at
@@ -124,6 +134,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                     immediate_safety_risk,
                     cumulative_duration_s,
                     current_state,
+                    state_retries,
                     recording_consent,
                     ai_consent,
                     created_at,
