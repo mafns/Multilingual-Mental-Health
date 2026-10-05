@@ -13,7 +13,7 @@ from typing import Dict, Any, List
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
-from app.prosody import analyze_audio_prosody
+from app.prosody import analyze_session_prosody
 from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinician
 from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
 from app import asr, interviewer, tts
@@ -365,10 +365,10 @@ async def finalize_session(payload: dict):
         summary.ranked_flags = sorted(safety_flags + summary.ranked_flags, key=lambda f: risk_order.get(f.safety_risk, 3))
     summary.safety_review_required = session_state.get("safety_review_required", False)
 
-    # Extract Acoustic Prosody Telemetry
-    word_count = len(summary.transcript.split()) if summary.transcript else 0
-    if os.path.exists(master_path):
-        prosody_dict = await asyncio.to_thread(analyze_audio_prosody, master_path, word_count)
+    # Extract Acoustic Prosody Telemetry per patient turn, so time between turns is not counted as pausing
+    if turn_wavs:
+        word_counts = [len(t.get("words", [])) for t in session_state["turn_records"] if t.get("audio_file")]
+        prosody_dict = await asyncio.to_thread(analyze_session_prosody, turn_wavs, word_counts)
         summary.prosody = ProsodyTelemetry(**prosody_dict)
 
     with open(SESSIONS_LOG_PATH, "a", encoding="utf-8") as f:
