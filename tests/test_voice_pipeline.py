@@ -81,7 +81,7 @@ def pipeline(tmp_path_factory):
     sys.modules["faster_whisper"] = types.SimpleNamespace(WhisperModel=FakeWhisper)
     sys.modules["edge_tts"] = types.SimpleNamespace(Communicate=FakeCommunicate)
     sys.modules["app.evaluator"] = types.SimpleNamespace(evaluate_intake_session=lambda **kw: None)
-    sys.modules["app.prosody"] = types.SimpleNamespace(analyze_audio_prosody=lambda *a: {})
+    sys.modules["app.prosody"] = types.SimpleNamespace(analyze_audio_prosody=lambda *a: {}, analyze_session_prosody=lambda *a: {})
     for name in [m for m in sys.modules if m in ("app.main", "app.asr", "app.tts", "app.interviewer")]:
         del sys.modules[name]
 
