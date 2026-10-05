@@ -27,3 +27,6 @@ frontend/out/
 # Environment Variables
 .env
 .env.local
+# Licensed guideline sources (see assets/guidelines/sources/README.md)
+assets/guidelines/sources/*
+!assets/guidelines/sources/README.md

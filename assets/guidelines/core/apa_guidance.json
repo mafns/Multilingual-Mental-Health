@@ -1,0 +1,36 @@
+{
+  "source": "American Psychiatric Association practice guidelines, including the Practice Guideline for the Assessment and Treatment of Patients With Suicidal Behaviors and the Practice Guidelines for the Psychiatric Evaluation of Adults (3rd ed.).",
+  "source_url": "https://psychiatryonline.org/guidelines",
+  "license_note": "Original summary written for this project. It paraphrases the source and is not verbatim source text; add the licensed full text through assets/guidelines/sources/ if your institution holds a licence.",
+  "entries": [
+    {
+      "guideline_id": "APA-SEV-IMPAIRMENT",
+      "title": "APA Severity Classification Thresholds",
+      "cluster": "behavior_coping",
+      "symptom_domains": [
+        "functional",
+        "affective",
+        "somatic"
+      ],
+      "text": "Low severity indicates symptoms present with mild distress but intact functional capacity across social/occupational roles. Moderate severity represents manageable functional degradation, requiring extra effort to maintain activities of daily living. Severe severity represents substantial inability to perform essential occupational, family, self-care, or academic obligations."
+    },
+    {
+      "guideline_id": "APA-SUICIDE-RISK-ASSESSMENT",
+      "title": "APA Psychiatric Evaluation: Suicide Risk Assessment (summary)",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "An initial psychiatric evaluation should assess current suicidal ideas, plans, intent, access to means including firearms, prior suicide attempts and self-harm, current hopelessness, anxiety, insomnia, substance use, recent losses, and the presence of supports. Risk is a clinical judgement that integrates these factors; no single item or scale score predicts suicide on its own, so screening results require clinician review."
+    },
+    {
+      "guideline_id": "APA-PROTECTIVE-FACTORS",
+      "title": "APA Protective Factors Against Suicide and Distress (summary)",
+      "cluster": "behavior_coping",
+      "symptom_domains": [
+        "resource"
+      ],
+      "text": "Protective factors include strong connections to family and community, responsibility for children or others, religious or spiritual beliefs and practices, reasons for living, effective problem-solving and coping skills, restricted access to lethal means, and an ongoing supportive relationship with clinical care. Protective factors should be documented alongside risk factors but do not cancel out acute risk."
+    }
+  ]
+}

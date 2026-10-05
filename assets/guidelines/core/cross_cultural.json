@@ -1,0 +1,39 @@
+{
+  "source": "Kleinman A. Patients and Healers in the Context of Culture (1980); Kirmayer LJ & Young A. Culture and somatization (Psychosomatic Medicine, 1998); APA DSM-5-TR Cultural Formulation Interview.",
+  "source_url": "https://www.psychiatry.org/psychiatrists/practice/dsm/educational-resources/assessment-measures",
+  "license_note": "Original summary written for this project. It paraphrases the source and is not verbatim source text; add the licensed full text through assets/guidelines/sources/ if your institution holds a licence.",
+  "entries": [
+    {
+      "guideline_id": "CROSS-CULT-SOMATIZATION",
+      "title": "Kleinman & APA Cultural Formulation: Somatic Affect Distinctions",
+      "cluster": "somatic",
+      "symptom_domains": [
+        "somatic",
+        "affective"
+      ],
+      "text": "In South Asian, Middle Eastern, and Southeast Asian cohorts, affective distress is commonly expressed through somatic idioms (e.g., 'ghabrahat' for heart palpitations/anxiety, 'masikip ang dibdib' for chest tightness/grief). These represent valid primary affective complaints and must be classified under their affective/somatic clinical clusters, not discarded as hypochondriasis."
+    },
+    {
+      "guideline_id": "CROSS-CULT-HYPERBOLE-GUARD",
+      "title": "Transcultural Linguistic Markers: Idiomatic Hyperbole vs Acute Risk",
+      "cluster": "trauma_stressor",
+      "symptom_domains": [
+        "risk",
+        "affective"
+      ],
+      "text": "Linguistic idioms conveying exhaustion or frustration (e.g., 'mar hi dala' in Hindi, 'mamatay sa pagod' in Tagalog, 'بموت من التعب' in Arabic) reflect figurative emphasis on extreme fatigue or situational pressure. When contextual inquiry confirms no explicit preparatory behaviors or intent to die, safety_risk remains 'none' or 'review', while symptom_severity remains high."
+    },
+    {
+      "guideline_id": "CROSS-CULT-FORMULATION-INTERVIEW",
+      "title": "Cultural Formulation Interview: Core Domains (summary)",
+      "cluster": "behavior_coping",
+      "symptom_domains": [
+        "affective",
+        "somatic",
+        "functional",
+        "resource"
+      ],
+      "text": "The Cultural Formulation Interview asks how the person defines the problem in their own words, what they believe causes it, what stressors and supports exist in their family and community, how cultural identity affects the problem, what self-coping and help-seeking they have tried, and what concerns they have about the clinician relationship. Responses help separate culturally normative expressions of distress from clinical impairment."
+    }
+  ]
+}

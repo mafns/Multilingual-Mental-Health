@@ -1,0 +1,36 @@
+{
+  "source": "Kroenke K, Spitzer RL, Williams JB. The PHQ-9 (J Gen Intern Med, 2001); Spitzer RL, et al. The GAD-7 (Arch Intern Med, 2006). Developed with an educational grant from Pfizer; no permission is required to reproduce, translate, display, or distribute.",
+  "source_url": "https://www.phqscreeners.com/",
+  "license_note": "Scoring thresholds and item content summarised from the freely distributable PHQ-9 and GAD-7 instruments.",
+  "entries": [
+    {
+      "guideline_id": "PHQ9-SEVERITY",
+      "title": "PHQ-9 Depression Severity Thresholds",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "affective",
+        "functional"
+      ],
+      "text": "The PHQ-9 scores nine DSM depressive symptoms over the last two weeks from 0 (not at all) to 3 (nearly every day). Total scores of 5, 10, 15, and 20 mark mild, moderate, moderately severe, and severe depression. Items cover little interest or pleasure, feeling down or hopeless, sleep problems, tiredness, appetite change, feeling bad about oneself, trouble concentrating, psychomotor change, and thoughts of being better off dead or of self-harm."
+    },
+    {
+      "guideline_id": "PHQ9-ITEM9",
+      "title": "PHQ-9 Item 9: Thoughts of Death or Self-Harm",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "Item 9 asks how often the person has been bothered by thoughts that they would be better off dead or of hurting themselves in some way. Any positive response, regardless of the total PHQ-9 score, requires a same-day suicide risk assessment by a clinician."
+    },
+    {
+      "guideline_id": "GAD7-SEVERITY",
+      "title": "GAD-7 Anxiety Severity Thresholds",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "affective",
+        "somatic"
+      ],
+      "text": "The GAD-7 scores seven anxiety symptoms over the last two weeks from 0 to 3: feeling nervous or on edge, not being able to stop worrying, worrying too much, trouble relaxing, restlessness, irritability, and feeling afraid something awful might happen. Total scores of 5, 10, and 15 mark mild, moderate, and severe anxiety; 10 or more warrants further evaluation."
+    }
+  ]
+}
