@@ -233,3 +233,150 @@ def test_crisis_turn_still_speaks_the_safety_script(pipeline):
     data = res.json()
     assert data["immediate_safety_risk"] is True
     assert data["audio_url"].startswith("http://localhost:8000/api/tts/")
+
+
+def _say(p, session_id, text, language="en"):
+    FakeWhisper.next_segments = [
+        SimpleNamespace(text=" " + text, no_speech_prob=0.01, avg_logprob=-0.2, words=[]),
+    ]
+    try:
+        res = _post_turn(p, session_id, language)
+    finally:
+        FakeWhisper.next_segments = None
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def _finalize_with_stub_evaluator(p, session_id, monkeypatch):
+    from app.schemas import ClinicalFlag, IntakeSessionSummary
+
+    def fake_evaluate(session_id, dialogue_history, turn_records, language, immediate_risk):
+        llm_flag = ClinicalFlag(
+            flag_id=f"FLAG-{session_id}-00", symptom_severity="moderate", safety_risk="none",
+            cluster="somatic", four_p_factor="perpetuating", verbatim_quote="sleeping badly",
+            english_translation="sleeping badly", contextual_justification="sleep",
+            guideline_id="X", evidence_citation="Y",
+        )
+        return IntakeSessionSummary(
+            session_id=session_id, patient_language=language, total_turns=len(turn_records),
+            immediate_safety_risk=immediate_risk, summary_narrative="", transcript="",
+            ranked_flags=[llm_flag],
+        )
+
+    monkeypatch.setattr(p.main, "evaluate_intake_session", fake_evaluate)
+    res = p.client.post("/api/intake/finalize", json={"session_id": session_id})
+    assert res.status_code == 200, res.text
+    return res.json()
+
+
+def test_passive_distress_asks_a_safety_question_instead_of_moving_on(pipeline):
+    _ollama_handler.requests.clear()
+    data = _say(pipeline, "SES-TIER2ASK001", "Honestly I'm tired of living.")
+    assert data["assistant_reply"] == pipeline.main.get_safety_check_question("en")
+    assert data["tabs_focus"] == "safety_check"
+    assert data["session_complete"] is False
+    assert data["immediate_safety_risk"] is False
+    assert data["audio_url"].startswith("http://localhost:8000/api/tts/")
+    # The safety question is fixed text, not left to the interviewer model.
+    assert not [r for r in _ollama_handler.requests if r.get("messages")]
+    state = pipeline.main.SERVER_SESSIONS["SES-TIER2ASK001"]
+    assert state["safety_review_required"] is True
+    assert state["current_state"] == "q1_affect"
+    assert len(state["turn_records"]) == 1
+
+
+def test_safety_question_is_asked_in_the_patients_language(pipeline):
+    data = _say(pipeline, "SES-TIER2HI0001", "sab khatam karna hai", language="hi")
+    assert data["assistant_reply"] == pipeline.main.get_safety_check_question("hi")
+
+
+def test_yes_to_the_safety_question_starts_the_crisis_protocol(pipeline):
+    sid = "SES-TIER2YES001"
+    _say(pipeline, sid, "I can't go on.")
+    data = _say(pipeline, sid, "Sometimes, yeah.")
+    assert data["immediate_safety_risk"] is True
+    assert data["session_complete"] is True
+    assert data["tabs_focus"] == "crisis_halt"
+    assert data["crisis_resource"]["helpline_number"]
+    event = pipeline.main.SERVER_SESSIONS[sid]["safety_events"][0]
+    assert event["outcome"] == "escalated"
+
+
+def test_explicit_statement_after_the_question_starts_the_crisis_protocol(pipeline):
+    sid = "SES-TIER2T1A001"
+    _say(pipeline, sid, "I'm tired of living.")
+    data = _say(pipeline, sid, "No... I want to kill myself.")
+    assert data["tabs_focus"] == "crisis_halt"
+    assert pipeline.main.SERVER_SESSIONS[sid]["safety_events"][0]["outcome"] == "escalated"
+
+
+def test_more_distress_in_the_answer_starts_the_crisis_protocol(pipeline):
+    sid = "SES-TIER2AGN001"
+    _say(pipeline, sid, "I'm tired of living.")
+    data = _say(pipeline, sid, "I just can't go on.")
+    assert data["tabs_focus"] == "crisis_halt"
+
+
+def test_no_to_the_safety_question_resumes_the_intake_and_flags_the_clinician(pipeline, monkeypatch):
+    sid = "SES-TIER2NO0001"
+    _say(pipeline, sid, "I'm tired of living.")
+    data = _say(pipeline, sid, "No, not really. I just feel exhausted.")
+    assert data["immediate_safety_risk"] is False
+    assert data["tabs_focus"] != "crisis_halt"
+    assert data["assistant_reply"].startswith("That tiredness")
+    state = pipeline.main.SERVER_SESSIONS[sid]
+    assert state["safety_events"][0]["outcome"] == "denied"
+    assert state["awaiting_safety_answer"] is False
+
+    summary = _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    assert summary["safety_review_required"] is True
+    assert summary["immediate_safety_risk"] is False
+    first = summary["ranked_flags"][0]
+    assert first["flag_id"] == f"SAFETY-{sid}-00"
+    assert first["safety_risk"] == "review"
+    assert first["verbatim_quote"] == "I'm tired of living."
+    assert "not really" in first["contextual_justification"]
+    assert len(summary["ranked_flags"]) == 2
+
+
+def test_unclear_answer_resumes_the_intake_but_keeps_the_flag(pipeline):
+    sid = "SES-TIER2UNC001"
+    _say(pipeline, sid, "I'm tired of living.")
+    data = _say(pipeline, sid, "I don't know how to answer that.")
+    assert data["tabs_focus"] != "crisis_halt"
+    state = pipeline.main.SERVER_SESSIONS[sid]
+    assert state["safety_events"][0]["outcome"] == "unclear"
+    assert state["safety_review_required"] is True
+
+
+def test_safety_question_is_asked_once_per_session(pipeline, monkeypatch):
+    sid = "SES-TIER2ONCE01"
+    _say(pipeline, sid, "I'm tired of living.")
+    _say(pipeline, sid, "No.")
+    data = _say(pipeline, sid, "Some days I feel I can't go on, but I'm not going to do anything.")
+    assert data["tabs_focus"] not in ("safety_check", "crisis_halt")
+    assert data["assistant_reply"].startswith("That tiredness")
+    state = pipeline.main.SERVER_SESSIONS[sid]
+    assert [e["outcome"] for e in state["safety_events"]] == ["denied", "repeat"]
+    assert len(state["turn_records"]) == 3
+
+    summary = _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    safety = [f for f in summary["ranked_flags"] if f["flag_id"].startswith("SAFETY-")]
+    assert [f["turn_idx"] for f in safety] == [0, 2]
+
+
+def test_session_ending_before_the_answer_still_flags_the_clinician(pipeline, monkeypatch):
+    sid = "SES-TIER2END001"
+    _say(pipeline, sid, "I'm tired of living.")
+    summary = _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    assert summary["safety_review_required"] is True
+    assert summary["ranked_flags"][0]["safety_risk"] == "review"
+    assert "before the patient answered" in summary["ranked_flags"][0]["contextual_justification"]
+
+
+def test_plain_turns_do_not_flag_safety(pipeline):
+    sid = "SES-TIER2NONE01"
+    _say(pipeline, sid, "Work has been stressful and I sleep badly.")
+    state = pipeline.main.SERVER_SESSIONS[sid]
+    assert state["safety_review_required"] is False
+    assert state["safety_events"] == []
