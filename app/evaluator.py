@@ -1,11 +1,20 @@
-from openai import OpenAI
+import os
+import logging
+from openai import OpenAI, APIConnectionError, APITimeoutError
 import instructor
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 
-from app.schemas import EvaluatorPayload, IntakeSessionSummary, ClinicalFlag
+from app.schemas import EvaluatorPayload, ExtractedClinicalEntity, IntakeSessionSummary, ClinicalFlag
 from app.align import align_quote_to_audio
-from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, IDIOM_LEXICON
+from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, normalize_text, IDIOM_LEXICON
 from app.knowledge_base import search_clinical_evidence, format_evidence_for_prompt
+
+log = logging.getLogger("evaluator")
+
+# Tried in order; if every model fails (e.g. Ollama is down) a rule-based summary is used instead.
+EVALUATOR_MODELS = [
+    m.strip() for m in os.getenv("EVALUATOR_MODELS", "qwen2.5:7b,qwen2.5:3b").split(",") if m.strip()
+]
 
 client = instructor.from_openai(
     OpenAI(base_url="http://localhost:11434/v1", api_key="ollama"),
@@ -67,17 +76,13 @@ FULL DIALOGUE TRANSCRIPT:
 {formatted_dialogue}
 """
 
-    payload = client.chat.completions.create(
-        model="qwen2.5:7b",
-        response_model=EvaluatorPayload,
-        temperature=0.0,
-        messages=[
-            {"role": "system", "content": EVALUATOR_SYSTEM_PROMPT},
-            {"role": "user", "content": user_prompt}
-        ]
-    )
+    payload = _run_llm_evaluator(user_prompt)
+    if payload is None:
+        log.warning("All evaluator models failed for session %s. Using rule-based summary.", session_id)
+        payload = _rule_based_payload(turn_records, language, immediate_risk)
 
-    lang_lexicon = {entry["id"]: entry["gloss"] for entry in IDIOM_LEXICON.get(language, [])}
+    lang_key = "tl" if language in ["tl", "fil"] else language
+    lang_lexicon = {entry["id"]: entry["gloss"] for entry in IDIOM_LEXICON.get(lang_key, [])}
 
     ranked_flags: List[ClinicalFlag] = []
     for idx, ent in enumerate(payload.entities):
@@ -135,3 +140,134 @@ FULL DIALOGUE TRANSCRIPT:
         ranked_flags=ranked_flags,
         audio_url=f"http://localhost:8000/api/sessions/audio/{session_id}"
     )
+
+
+def _run_llm_evaluator(user_prompt: str) -> Optional[EvaluatorPayload]:
+    for model in EVALUATOR_MODELS:
+        try:
+            return client.chat.completions.create(
+                model=model,
+                response_model=EvaluatorPayload,
+                temperature=0.0,
+                messages=[
+                    {"role": "system", "content": EVALUATOR_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_prompt}
+                ]
+            )
+        except Exception as exc:
+            log.exception("Evaluator model %s failed.", model)
+            if _is_connection_error(exc):
+                # Every model is served by the same Ollama host; no point trying the others.
+                break
+    return None
+
+
+def _is_connection_error(exc: BaseException) -> bool:
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, (APIConnectionError, APITimeoutError)):
+            return True
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+# Lexicon clinical_domain -> (symptom_domain, TABS cluster, guideline_id)
+_DOMAIN_MAP = {
+    "somatic": ("somatic", "somatic", "CROSS-CULT-SOMATIZATION"),
+    "affective": ("affective", "affect_mood", "DSM5-MDD-CRIT-A"),
+    "functional": ("functional", "behavior_coping", "APA-SEV-IMPAIRMENT"),
+    "risk": ("risk", "affect_mood", "CSSRS-LVL-1-PASSIVE"),
+}
+
+# Minimal English keyword cues, used only when no LLM is reachable.
+_KEYWORD_CUES = [
+    (["want to die", "kill myself", "end my life", "no reason to live", "better off dead"],
+     "risk", "affect_mood", "severe", "review", "CSSRS-LVL-1-PASSIVE"),
+    (["hopeless", "empty", "worthless", "depressed", "no interest"],
+     "affective", "affect_mood", "moderate", "none", "DSM5-MDD-CRIT-A"),
+    (["can't sleep", "cannot sleep", "insomnia", "not eating", "no appetite", "stay in bed"],
+     "functional", "behavior_coping", "moderate", "none", "DSM5-MDD-FUNCTIONAL"),
+    (["panic", "racing heart", "chest is tight", "chest tight", "can't breathe"],
+     "somatic", "somatic", "moderate", "none", "DSM5-PANIC-ATTACK"),
+    (["anxious", "worried", "constant worry"],
+     "affective", "affect_mood", "moderate", "none", "DSM5-GAD-CRIT"),
+]
+
+
+def _rule_based_payload(
+    turn_records: List[Dict[str, Any]],
+    language: str,
+    immediate_risk: bool
+) -> EvaluatorPayload:
+    """Deterministic summary from lexicon and keyword matches when no LLM is available."""
+    patient_text = " ".join(t.get("text", "") for t in turn_records)
+    norm_text = normalize_text(patient_text)
+    lang_key = "tl" if language in ["tl", "fil"] else language
+    note = "Automated rule-based match; LLM evaluator unavailable. Requires clinician review."
+
+    entities: List[ExtractedClinicalEntity] = []
+    for entry in IDIOM_LEXICON.get(lang_key, []):
+        mapping = _DOMAIN_MAP.get(entry["clinical_domain"])
+        if mapping is None:  # hyperbole entries are not distress signals
+            continue
+        phrase = next((p for p in entry["phrases"] if normalize_text(p) in norm_text), None)
+        if phrase is None:
+            continue
+        symptom_domain, cluster, guideline_id = mapping
+        severity = entry["default_severity"] if entry["default_severity"] in ("low", "moderate", "severe") else "low"
+        entities.append(ExtractedClinicalEntity(
+            verbatim_quote=phrase,
+            english_translation=entry["gloss"],
+            cluster=cluster,
+            four_p_factor="perpetuating",
+            symptom_domain=symptom_domain,
+            symptom_severity=severity,
+            safety_risk="review" if symptom_domain == "risk" else "none",
+            idiom_id=entry["id"],
+            contextual_justification=f"{entry['context_modifiers']} {note}",
+            guideline_id=guideline_id,
+            evidence_citation=note
+        ))
+
+    for phrases, symptom_domain, cluster, severity, risk, guideline_id in _KEYWORD_CUES:
+        phrase = next((p for p in phrases if p in norm_text), None)
+        if phrase is None:
+            continue
+        entities.append(ExtractedClinicalEntity(
+            verbatim_quote=phrase,
+            english_translation=phrase,
+            cluster=cluster,
+            four_p_factor="perpetuating",
+            symptom_domain=symptom_domain,
+            symptom_severity=severity,
+            safety_risk=risk,
+            contextual_justification=f"Keyword cue detected in patient speech. {note}",
+            guideline_id=guideline_id,
+            evidence_citation=note
+        ))
+
+    if immediate_risk and not any(e.symptom_domain == "risk" for e in entities):
+        entities.append(ExtractedClinicalEntity(
+            verbatim_quote="",
+            english_translation="Crisis language detected by the safety screen during the intake.",
+            cluster="affect_mood",
+            four_p_factor="precipitating",
+            symptom_domain="risk",
+            symptom_severity="severe",
+            safety_risk="urgent",
+            contextual_justification=f"Tier-1 safety screen triggered during the session. {note}",
+            guideline_id="CSSRS-LVL-1-PASSIVE",
+            evidence_citation=note
+        ))
+
+    narrative = (
+        f"Automated fallback summary: the clinical language model was unavailable, so this intake "
+        f"({len(turn_records)} patient turns, language: {language}) was screened with rule-based "
+        f"lexicon and keyword matching only. {len(entities)} potential indicator(s) were found. "
+    )
+    if immediate_risk:
+        narrative += "The safety screen flagged immediate risk during the session. "
+    narrative += "Full clinician review of the transcript and audio is required."
+
+    return EvaluatorPayload(summary_narrative=narrative, entities=entities)
