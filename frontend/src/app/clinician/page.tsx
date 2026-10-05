@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 
 interface ProsodyMetrics {
   duration_s: number;
@@ -49,6 +49,9 @@ interface ClinicalFlag {
   contextual_justification: string;
   guideline_id: string;
   evidence_citation: string;
+  guideline_title?: string;
+  guideline_source?: string;
+  citation_status?: "verified" | "excerpt_substituted" | "guideline_reassigned";
   audio_start: number;
   audio_end: number;
   verified_in_audio: boolean;
@@ -59,6 +62,7 @@ interface IntakeSessionSummary {
   patient_language: string;
   total_turns: number;
   immediate_safety_risk: boolean;
+  safety_review_required?: boolean;
   summary_narrative: string;
   transcript: string;
   ranked_flags: ClinicalFlag[];
@@ -78,6 +82,43 @@ interface ReviewDraft {
   error?: string;
 }
 
+const WAVEFORM_BARS = 600;
+
+const formatTime = (s: number) => {
+  const m = Math.floor(s / 60);
+  const rest = s - m * 60;
+  return `${m}:${rest.toFixed(2).padStart(5, "0")}`;
+};
+
+const riskColor = (risk: ClinicalFlag["safety_risk"]) =>
+  risk === "urgent" ? "#f43f5e" : risk === "review" ? "#f59e0b" : "#2dd4bf";
+
+// Peak amplitude per bar, normalized to 0..1, from the decoded master recording.
+async function computePeaks(url: string, bars: number): Promise<{ peaks: number[]; duration: number }> {
+  const buf = await (await fetch(url)).arrayBuffer();
+  const ctx = new AudioContext();
+  try {
+    const audio = await ctx.decodeAudioData(buf);
+    const data = audio.getChannelData(0);
+    const size = Math.max(1, Math.floor(data.length / bars));
+    const peaks: number[] = [];
+    let max = 0;
+    for (let i = 0; i < bars; i++) {
+      let peak = 0;
+      const end = Math.min(data.length, (i + 1) * size);
+      for (let j = i * size; j < end; j++) {
+        const v = Math.abs(data[j]);
+        if (v > peak) peak = v;
+      }
+      peaks.push(peak);
+      if (peak > max) max = peak;
+    }
+    return { peaks: peaks.map((p) => (max > 0 ? p / max : 0)), duration: audio.duration };
+  } finally {
+    ctx.close();
+  }
+}
+
 const emptyDraft = (): ReviewDraft => ({
   is_warranted: true,
   revised_symptom_severity: "",
@@ -95,6 +136,13 @@ export default function ClinicianDashboard() {
   const [loading, setLoading] = useState<boolean>(false);
   const [audioSrc, setAudioSrc] = useState<string>("");
   const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
+  const [peaks, setPeaks] = useState<number[]>([]);
+  const [audioDuration, setAudioDuration] = useState<number>(0);
+  const [playhead, setPlayhead] = useState<number>(0);
+  const [activeFlagId, setActiveFlagId] = useState<string>("");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const stopAtRef = useRef<number | null>(null);
+  const rafRef = useRef<number | null>(null);
 
   const sessionData = sessions.find((s) => s.session_id === selectedSessionId) ?? null;
 
@@ -160,6 +208,68 @@ export default function ClinicianDashboard() {
       setAudioSrc("");
     };
   }, [token, sessionData?.audio_url]);
+
+  useEffect(() => {
+    if (!audioSrc) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPeaks([]);
+      setAudioDuration(0);
+      setPlayhead(0);
+      return;
+    }
+    let cancelled = false;
+    computePeaks(audioSrc, WAVEFORM_BARS)
+      .then(({ peaks, duration }) => {
+        if (cancelled) return;
+        setPeaks(peaks);
+        setAudioDuration(duration);
+      })
+      .catch((e) => console.error("Failed to draw waveform:", e));
+    return () => {
+      cancelled = true;
+    };
+  }, [audioSrc]);
+
+  // Track the playhead every frame so a phrase stops on its last word, not up to 250ms later.
+  const tick = () => {
+    const el = audioRef.current;
+    if (!el) return;
+    setPlayhead(el.currentTime);
+    if (stopAtRef.current !== null && el.currentTime >= stopAtRef.current) {
+      el.pause();
+      el.currentTime = stopAtRef.current;
+      stopAtRef.current = null;
+      setActiveFlagId("");
+    }
+    if (!el.paused) rafRef.current = requestAnimationFrame(tick);
+  };
+
+  const startTicking = () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(tick);
+  };
+
+  useEffect(() => () => {
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+  }, []);
+
+  const seekTo = (seconds: number) => {
+    const el = audioRef.current;
+    if (!el) return;
+    stopAtRef.current = null;
+    setActiveFlagId("");
+    el.currentTime = seconds;
+    setPlayhead(seconds);
+  };
+
+  const playPhrase = (flag: ClinicalFlag) => {
+    const el = audioRef.current;
+    if (!el || !flag.verified_in_audio) return;
+    el.currentTime = flag.audio_start;
+    stopAtRef.current = flag.audio_end;
+    setActiveFlagId(flag.flag_id);
+    el.play().catch((e) => console.error("Playback failed:", e));
+  };
 
   const reviewKey = (sid: string, fid: string) => `${sid}::${fid}`;
 
@@ -254,7 +364,7 @@ export default function ClinicianDashboard() {
             >
               {sessions.map((s) => (
                 <option key={s.session_id} value={s.session_id}>
-                  {s.immediate_safety_risk ? "⚠ " : ""}{s.session_id} ({s.patient_language.toUpperCase()})
+                  {s.immediate_safety_risk ? "⚠ " : s.safety_review_required ? "◆ " : ""}{s.session_id} ({s.patient_language.toUpperCase()})
                 </option>
               ))}
             </select>
@@ -291,6 +401,9 @@ export default function ClinicianDashboard() {
                   <span>Immediate Risk: <strong className={sessionData.immediate_safety_risk ? "text-rose-400" : "text-emerald-400"}>
                     {sessionData.immediate_safety_risk ? "CRITICAL TRIGGERED" : "CLEAR"}
                   </strong></span>
+                  {sessionData.safety_review_required && (
+                    <span>Safety Check: <strong className="text-amber-400">REVIEW NEEDED</strong></span>
+                  )}
                 </div>
               </section>
 
@@ -410,7 +523,57 @@ export default function ClinicianDashboard() {
               {/* Full Transcript */}
               <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 shadow-sm">
                 <h2 className="text-xs uppercase font-bold tracking-wider text-slate-400 mb-3">Verbatim Intake Transcript</h2>
-                {audioSrc && <audio controls src={audioSrc} className="w-full mb-3" />}
+                {audioSrc && (
+                  <div className="mb-3 space-y-2">
+                    {peaks.length > 0 && audioDuration > 0 && (
+                      <div
+                        className="relative h-20 bg-slate-950/70 border border-slate-800/80 rounded-lg cursor-pointer overflow-hidden"
+                        onClick={(e) => {
+                          const rect = e.currentTarget.getBoundingClientRect();
+                          seekTo(((e.clientX - rect.left) / rect.width) * audioDuration);
+                        }}
+                      >
+                        <svg viewBox={`0 0 ${peaks.length} 100`} preserveAspectRatio="none" className="absolute inset-0 w-full h-full">
+                          {peaks.map((p, i) => (
+                            <rect key={i} x={i} width={0.7} y={50 - Math.max(1, p * 48)} height={Math.max(2, p * 96)} fill="#475569" />
+                          ))}
+                        </svg>
+                        {sessionData.ranked_flags.filter((f) => f.verified_in_audio).map((f) => (
+                          <button
+                            key={f.flag_id}
+                            title={`${f.verbatim_quote} (${formatTime(f.audio_start)} to ${formatTime(f.audio_end)})`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              playPhrase(f);
+                            }}
+                            className="absolute top-0 bottom-0 border-x"
+                            style={{
+                              left: `${(f.audio_start / audioDuration) * 100}%`,
+                              width: `${Math.max(0.4, ((f.audio_end - f.audio_start) / audioDuration) * 100)}%`,
+                              backgroundColor: `${riskColor(f.safety_risk)}${activeFlagId === f.flag_id ? "66" : "33"}`,
+                              borderColor: riskColor(f.safety_risk),
+                            }}
+                          />
+                        ))}
+                        <div
+                          className="absolute top-0 bottom-0 w-px bg-white pointer-events-none"
+                          style={{ left: `${(playhead / audioDuration) * 100}%` }}
+                        />
+                      </div>
+                    )}
+                    <audio
+                      ref={audioRef}
+                      controls
+                      src={audioSrc}
+                      className="w-full"
+                      onPlay={startTicking}
+                      onSeeked={(e) => setPlayhead(e.currentTarget.currentTime)}
+                      onPause={() => {
+                        if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+                      }}
+                    />
+                  </div>
+                )}
                 <div className="p-3 bg-slate-950/70 border border-slate-800/80 rounded-lg text-sm text-slate-300 font-mono leading-relaxed">
                   {sessionData.transcript || "No transcript recorded for this session."}
                 </div>
@@ -452,6 +615,18 @@ export default function ClinicianDashboard() {
                       &ldquo;{flag.verbatim_quote}&rdquo;
                     </blockquote>
 
+                    {flag.verified_in_audio ? (
+                      <button
+                        onClick={() => playPhrase(flag)}
+                        disabled={!audioSrc}
+                        className="text-[11px] text-teal-300 hover:text-teal-200 disabled:opacity-50 font-mono"
+                      >
+                        {activeFlagId === flag.flag_id ? "■ Playing" : "▶ Play phrase"} {formatTime(flag.audio_start)} to {formatTime(flag.audio_end)}
+                      </button>
+                    ) : (
+                      <p className="text-[11px] text-slate-500">Quote not found word for word in the recording.</p>
+                    )}
+
                     {/* Translation & Cultural Formulation */}
                     {flag.english_translation !== flag.verbatim_quote && (
                       <p className="text-[11px] text-slate-400">
@@ -470,7 +645,18 @@ export default function ClinicianDashboard() {
                       <div className="flex items-center gap-1.5 text-teal-400 font-mono text-[10px]">
                         <span>📜</span>
                         <strong>{flag.guideline_id}</strong>
+                        {flag.citation_status && flag.citation_status !== "verified" && (
+                          <span
+                            className="bg-amber-500/10 text-amber-400 px-1.5 py-0.5 rounded font-sans"
+                            title="The model's citation did not match the guideline text, so the guideline excerpt is shown instead."
+                          >
+                            {flag.citation_status === "guideline_reassigned" ? "guideline auto-assigned" : "excerpt auto-quoted"}
+                          </span>
+                        )}
                       </div>
+                      {flag.guideline_title && (
+                        <p className="text-slate-300 text-[10px]" title={flag.guideline_source}>{flag.guideline_title}</p>
+                      )}
                       <p className="text-slate-400 text-[10px] leading-normal">{flag.evidence_citation}</p>
                     </div>
 

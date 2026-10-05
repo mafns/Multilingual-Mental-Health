@@ -1,0 +1,52 @@
+{
+  "source": "Posner K, et al. Columbia-Suicide Severity Rating Scale (C-SSRS). The Columbia Lighthouse Project.",
+  "source_url": "https://cssrs.columbia.edu/",
+  "license_note": "Original summary written for this project. It paraphrases the source and is not verbatim source text; add the licensed full text through assets/guidelines/sources/ if your institution holds a licence. The C-SSRS itself is free to use after registering with the Columbia Lighthouse Project.",
+  "entries": [
+    {
+      "guideline_id": "CSSRS-LVL-1-PASSIVE",
+      "title": "C-SSRS Level 1: Wish to be Dead",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "Subject endorses thoughts about a wish to be dead or not alive anymore, or wish to fall asleep and not wake up. Evaluated as safety_risk 'review' unless accompanied by intent or plan."
+    },
+    {
+      "guideline_id": "CSSRS-LVL-2-ACTIVE-NO-INTENT",
+      "title": "C-SSRS Level 2: Active Suicidal Ideation without Intent",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "General non-specific thoughts of wanting to end one's life (e.g., 'I've thought about killing myself') without general thoughts of ways to kill oneself/associated methods, intent, or plan. Classified as safety_risk 'urgent'."
+    },
+    {
+      "guideline_id": "CSSRS-LVL-3-METHOD-NO-PLAN",
+      "title": "C-SSRS Level 3: Active Ideation with Any Methods, without Intent",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "Thoughts of suicide with at least one method considered during the assessment period, but without a specific plan with time, place, or method details worked out, and without stated intent to act. For example, 'I thought about taking an overdose but I never made a specific plan as to when, where, or how I would do it, and I would never go through with it.' Classified as safety_risk 'urgent'."
+    },
+    {
+      "guideline_id": "CSSRS-LVL-4-PLAN-INTENT",
+      "title": "C-SSRS Level 4/5: Active Ideation with Intent and Plan",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "Active suicidal thoughts with explicit intent to act on them, with or without a formulated plan. Represents an acute psychiatric emergency requiring immediate safety intervention and safety_risk 'urgent'."
+    },
+    {
+      "guideline_id": "CSSRS-BEHAVIOR-PREPARATORY",
+      "title": "C-SSRS Suicidal Behaviour: Preparatory Acts, Aborted and Interrupted Attempts",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "Suicidal behaviour includes actual attempts, interrupted attempts (stopped by an outside circumstance), aborted or self-interrupted attempts (the person stops themselves), and preparatory acts such as collecting pills, obtaining a weapon, giving away valuables, or writing a suicide note. Any suicidal behaviour, especially in the past three months, is classified as safety_risk 'urgent' regardless of current stated intent."
+    }
+  ]
+}

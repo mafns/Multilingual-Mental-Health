@@ -1,8 +1,8 @@
 import os
 import re
 import json
+import time
 import shutil
-import glob
 import subprocess
 import asyncio
 import logging
@@ -12,15 +12,17 @@ from typing import Dict, Any, List
 
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from app.prosody import analyze_session_prosody
 from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinician
 from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
+from app import asr, interviewer, tts
 from app.asr import transcribe_turn
-from app.crisis import assess_crisis
-from app.interviewer import generate_next_intake_question
+from app.crisis import assess_crisis, classify_safety_answer, get_crisis_resource, get_safety_check_question, build_safety_flags
+from app.interviewer import generate_next_intake_question, _generate_intake_closure
 from app.evaluator import evaluate_intake_session
-from app.tts import synthesize_voice_reply
+from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
+from app.session_store import SQLiteSessionStore
 
 app = FastAPI(title="Clinical Voice Intake Platform")
 
@@ -43,7 +45,9 @@ os.makedirs(STORAGE_DIR, exist_ok=True)
 SESSIONS_LOG_PATH = "sessions_store.jsonl"
 FEEDBACK_LOG_PATH = "training_data_log.jsonl"
 
-SERVER_SESSIONS: Dict[str, Dict[str, Any]] = {}
+# Session state lives in SQLite (storage/sessions.db) so it survives backend restarts.
+# Reads return a copy, so handlers must write the updated state back before returning.
+SERVER_SESSIONS = SQLiteSessionStore()
 
 @app.on_event("startup")
 async def _warn_if_clinician_token_is_generated():
@@ -55,14 +59,38 @@ async def _warn_if_clinician_token_is_generated():
             flush=True,
         )
 
-async def _safe_tts(text: str, language: str) -> str | None:
+GREETINGS = {
+    "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
+    "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
+    "ar": "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
+    "fil": "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
+}
+
+@app.on_event("startup")
+async def _warm_up_voice_pipeline():
+    """Loads Whisper and the interviewer model and pre-synthesizes fixed prompts, in the background,
+    so the first patient does not wait on cold models or on TTS for the greeting and crisis script."""
+    fixed: List[tuple] = []
+    for lang, greeting in GREETINGS.items():
+        fixed.append((greeting, lang))
+        fixed.append((_generate_intake_closure(lang)["assistant_reply"], lang))
+        # Any tier-1 phrase returns the crisis script for that language.
+        _, resource = assess_crisis("kill myself", lang)
+        if resource:
+            fixed.append((resource["spoken_message"], lang))
+        fixed.append((get_safety_check_question(lang), lang))
+    asyncio.create_task(asyncio.to_thread(asr.warm_up))
+    asyncio.create_task(asyncio.to_thread(interviewer.warm_up))
+    asyncio.create_task(tts.prewarm(fixed))
+
+def _speech_url(text: str, language: str) -> str | None:
+    """Starts TTS in the background and returns a URL that streams the audio while it is being made."""
     try:
-        path = await synthesize_voice_reply(text, language)
-        log.info("TTS generated successfully for lang=%s: %s", language, path)
-        return path
+        key = tts.request_speech(text, language)
     except Exception:
-        log.exception("TTS synthesis failed for language=%s; falling back to text-only", language)
+        log.exception("TTS could not start for language=%s; falling back to text-only", language)
         return None
+    return f"http://localhost:8000/api/tts/{key}"
 
 def validate_session_id(sid: str) -> str:
     if not sid or not re.match(r"^SES-[A-Za-z0-9_-]{6,36}$", sid):
@@ -71,20 +99,26 @@ def validate_session_id(sid: str) -> str:
 
 @app.get("/api/intake/greeting")
 async def get_greeting_audio(language: str = "en"):
-    prompts = {
-        "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
-        "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
-        "ar": "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
-        "fil": "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
-    }
-    text = prompts.get(language, prompts["en"])
-    audio_path = await _safe_tts(text, language)
-    if not audio_path:
-        return {"audio_url": None, "text": text}
-    return {
-        "audio_url": f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}",
-        "text": text
-    }
+    text = GREETINGS.get(language, GREETINGS["en"])
+    return {"audio_url": _speech_url(text, language), "text": text}
+
+@app.get("/api/tts/{key}")
+async def stream_tts_audio(key: str):
+    """Serves a finished clip from disk, or streams one that is still being synthesized."""
+    if not tts.KEY_PATTERN.match(key):
+        raise HTTPException(status_code=400, detail="Invalid audio key.")
+    cached = tts.cached_audio(key)
+    if cached:
+        return FileResponse(cached[0], media_type=cached[1])
+    job = tts.get_job(key)
+    if job is None:
+        cached = tts.cached_audio(key)
+        if cached:
+            return FileResponse(cached[0], media_type=cached[1])
+        raise HTTPException(status_code=404, detail="Audio clip not found.")
+    if not await job.wait_for_audio():
+        raise HTTPException(status_code=503, detail="Speech synthesis failed.")
+    return StreamingResponse(job.iter_bytes(), media_type=job.media_type, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/intake/turn")
 async def handle_intake_turn(
@@ -104,21 +138,40 @@ async def handle_intake_turn(
             "turn_records": [],
             "immediate_safety_risk": False,
             "cumulative_duration_s": 0.0,
+            "cumulative_frames": 0,
             "current_state": "q1_affect",
-            "state_retries": 0
+            "state_retries": 0,
+            "safety_review_required": False,
+            "awaiting_safety_answer": False,
+            "safety_events": []
         }
 
     session_state = SERVER_SESSIONS[sid]
     turn_idx = len(session_state["turn_records"])
     turn_file_path = os.path.join(session_dir, f"turn_{turn_idx:03d}.webm")
+    turn_wav_path = os.path.join(session_dir, f"turn_{turn_idx:03d}.wav")
 
     with open(turn_file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
+    timings: Dict[str, int] = {}
+    t0 = time.perf_counter()
+    def _mark(stage: str) -> None:
+        timings[stage] = round((time.perf_counter() - t0) * 1000)
+
     have_transcript = False
     try:
-        asr_res = await asyncio.to_thread(transcribe_turn, turn_file_path, language)
+        # Decode to uniform 16 kHz PCM first so ASR word times and the master recording share one timeline.
+        try:
+            turn_frames = await asyncio.to_thread(normalize_to_pcm_wav, turn_file_path, turn_wav_path)
+        except subprocess.CalledProcessError as e:
+            log.error("Could not decode turn audio for %s: %s", sid, (e.stderr or b"").decode(errors="replace").strip())
+            raise HTTPException(status_code=400, detail="Could not decode the uploaded audio.")
+        _mark("decode_ms")
+
+        asr_res = await asyncio.to_thread(transcribe_turn, turn_wav_path, language)
         user_transcript = asr_res["text"]
+        _mark("asr_ms")
 
         if not user_transcript:
             raise HTTPException(status_code=400, detail="No speech detected.")
@@ -127,13 +180,69 @@ async def handle_intake_turn(
         # Deterministic Crisis Triage Check
         risk_level, emergency_resource = assess_crisis(user_transcript, language)
 
+        # Tier-2 follow-up: this turn answers the safety question asked on the previous turn.
+        if session_state.get("awaiting_safety_answer"):
+            session_state["awaiting_safety_answer"] = False
+            event = session_state["safety_events"][-1]
+            event["answer_turn_idx"] = turn_idx
+            event["answer"] = user_transcript
+            answer = "yes" if risk_level == "check" else classify_safety_answer(user_transcript, language)
+            if risk_level == "crisis" or answer == "yes":
+                event["outcome"] = "escalated"
+                risk_level, emergency_resource = "crisis", get_crisis_resource(language)
+            else:
+                event["outcome"] = "denied" if answer == "no" else "unclear"
+                log.warning("Session %s safety follow-up answered (%s); continuing intake, flagged for clinician", sid, event["outcome"])
+                # The answer is not itself a new tier-2 hit; carry on with the intake.
+                risk_level = "safe"
+
+        if risk_level == "check":
+            # Passive or ambiguous distress: flag the session for clinician review, and the first
+            # time it happens ask one gentle, direct safety question before going on.
+            session_state["safety_review_required"] = True
+            events = session_state.setdefault("safety_events", [])
+            ask_now = not any(e.get("question_asked") for e in events)
+            events.append({
+                "turn_idx": turn_idx,
+                "quote": user_transcript,
+                "question_asked": ask_now,
+                "outcome": "pending" if ask_now else "repeat",
+            })
+            log.warning("Session %s turn %d: tier-2 distress statement, flagged for clinician", sid, turn_idx)
+
+            if ask_now:
+                question = get_safety_check_question(language)
+                session_state["awaiting_safety_answer"] = True
+                session_state["history"].append({"role": "user", "content": user_transcript})
+                session_state["history"].append({"role": "assistant", "content": question})
+                _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
+                audio_url = _speech_url(question, language)
+                SERVER_SESSIONS[sid] = session_state
+                _mark("total_ms")
+                log.info("Turn %s/%d safety-check timings: %s", sid, turn_idx, timings)
+                return {
+                    "session_id": sid,
+                    "user_transcript": user_transcript,
+                    "assistant_reply": question,
+                    "audio_url": audio_url,
+                    "tabs_focus": "safety_check",
+                    "session_complete": False,
+                    "immediate_safety_risk": session_state["immediate_safety_risk"],
+                    "timings_ms": timings
+                }
+            # Asked once already this session: the flag is recorded, so continue the intake.
+
         if risk_level == "crisis":
             session_state["immediate_safety_risk"] = True
             session_state["history"].append({"role": "user", "content": user_transcript})
+            # Keep the crisis statement in the recording so clinicians can hear it.
+            _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
 
             spoken_script = emergency_resource["spoken_message"]
-            audio_path = await _safe_tts(spoken_script, language)
-            audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
+            audio_url = _speech_url(spoken_script, language)
+            SERVER_SESSIONS[sid] = session_state
+            _mark("total_ms")
+            log.info("Turn %s/%d crisis timings: %s", sid, turn_idx, timings)
 
             return {
                 "session_id": sid,
@@ -143,7 +252,8 @@ async def handle_intake_turn(
                 "session_complete": True,
                 "immediate_safety_risk": True,
                 "crisis_resource": emergency_resource,
-                "tabs_focus": "crisis_halt"
+                "tabs_focus": "crisis_halt",
+                "timings_ms": timings
             }
 
         # Co-Therapist Question Loop
@@ -157,6 +267,7 @@ async def handle_intake_turn(
             session_state.get("state_retries", 0)
         )
 
+        _mark("llm_ms")
         assistant_reply = turn_result["assistant_reply"]
         next_state = turn_result.get("next_state", "complete")
 
@@ -169,13 +280,13 @@ async def handle_intake_turn(
         session_state["current_state"] = next_state
         session_state["history"].append({"role": "assistant", "content": assistant_reply})
 
-        # Dynamic synthesis preserves voice consistency across turns
-        audio_path = await _safe_tts(assistant_reply, language)
-        audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
+        # Speech is synthesized in the background and streamed, so the reply is not held back by TTS.
+        audio_url = _speech_url(assistant_reply, language)
 
-        asr_res["cumulative_offset_s"] = session_state["cumulative_duration_s"]
-        session_state["cumulative_duration_s"] += asr_res["duration_s"]
-        session_state["turn_records"].append(asr_res)
+        _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
+        SERVER_SESSIONS[sid] = session_state
+        _mark("total_ms")
+        log.info("Turn %s/%d timings: %s", sid, turn_idx, timings)
 
         return {
             "session_id": sid,
@@ -184,13 +295,33 @@ async def handle_intake_turn(
             "audio_url": audio_url,
             "tabs_focus": session_state["current_state"],
             "session_complete": turn_result.get("session_complete", False),
-            "immediate_safety_risk": session_state["immediate_safety_risk"]
+            "immediate_safety_risk": session_state["immediate_safety_risk"],
+            "timings_ms": timings
         }
 
     except Exception as e:
-        if not have_transcript and os.path.exists(turn_file_path):
-            os.remove(turn_file_path)
+        if not have_transcript:
+            for path in (turn_file_path, turn_wav_path):
+                if os.path.exists(path):
+                    os.remove(path)
         raise e
+
+def _record_turn_audio(session_state: Dict[str, Any], asr_res: Dict[str, Any], wav_path: str, frames: int) -> None:
+    """Places a turn on the master timeline using its exact sample count, not a rounded duration."""
+    offset_frames = session_state.get("cumulative_frames", 0)
+    duration_s = frames_to_seconds(frames)
+    asr_res["audio_file"] = os.path.basename(wav_path)
+    asr_res["frame_offset"] = offset_frames
+    asr_res["frame_count"] = frames
+    asr_res["cumulative_offset_s"] = frames_to_seconds(offset_frames)
+    asr_res["duration_s"] = duration_s
+    # Keep word times inside the turn so a phrase never spills into the next one.
+    for w in asr_res.get("words", []):
+        w["start"] = min(max(w["start"], 0.0), duration_s)
+        w["end"] = min(max(w["end"], w["start"]), duration_s)
+    session_state["cumulative_frames"] = offset_frames + frames
+    session_state["cumulative_duration_s"] = frames_to_seconds(offset_frames + frames)
+    session_state["turn_records"].append(asr_res)
 
 @app.post("/api/intake/finalize", response_model=IntakeSessionSummary)
 async def finalize_session(payload: dict):
@@ -201,25 +332,20 @@ async def finalize_session(payload: dict):
     session_state = SERVER_SESSIONS[sid]
     session_dir = os.path.join(STORAGE_DIR, sid)
 
-    turn_files = sorted(glob.glob(os.path.join(session_dir, "turn_*.webm")))
-    master_path = os.path.join(session_dir, "master.mp3")
+    # Only turns that made it onto the timeline go into the master, in timeline order.
+    turn_wavs = [
+        os.path.join(session_dir, t["audio_file"])
+        for t in session_state["turn_records"]
+        if t.get("audio_file")
+    ]
+    master_path = os.path.join(session_dir, "master.wav")
 
-    if turn_files:
-        concat_txt = os.path.join(session_dir, "concat.txt")
-        with open(concat_txt, "w", encoding="utf-8") as f:
-            for tf in turn_files:
-                # Windows path normalization: convert backslashes to forward slashes for FFmpeg
-                clean_path = os.path.abspath(tf).replace("\\", "/")
-                f.write(f"file '{clean_path}'\n")
-
+    if turn_wavs:
         try:
-            await asyncio.to_thread(
-                subprocess.run,
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c:a", "libmp3lame", master_path],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
+            offsets = await asyncio.to_thread(concat_pcm_wavs, turn_wavs, master_path)
+            expected = [t["frame_offset"] for t in session_state["turn_records"] if t.get("audio_file")]
+            if offsets != expected:
+                log.error("Master audio offsets %s do not match turn offsets %s for session %s", offsets, expected, sid)
         except Exception:
             log.exception("Master audio stitching failed for session %s. Continuing with evaluation.", sid)
 
@@ -232,10 +358,17 @@ async def finalize_session(payload: dict):
         immediate_risk=session_state["immediate_safety_risk"]
     )
 
+    # Screen-detected distress always reaches the clinician, whatever the LLM evaluator found.
+    safety_flags = build_safety_flags(sid, session_state.get("safety_events", []), session_state["turn_records"])
+    if safety_flags:
+        risk_order = {"urgent": 0, "review": 1, "none": 2}
+        summary.ranked_flags = sorted(safety_flags + summary.ranked_flags, key=lambda f: risk_order.get(f.safety_risk, 3))
+    summary.safety_review_required = session_state.get("safety_review_required", False)
+
     # Extract Acoustic Prosody Telemetry per patient turn, so time between turns is not counted as pausing
-    if turn_files:
-        word_counts = [len(rec.get("words", [])) for rec in session_state["turn_records"]]
-        prosody_dict = await asyncio.to_thread(analyze_session_prosody, turn_files, word_counts)
+    if turn_wavs:
+        word_counts = [len(t.get("words", [])) for t in session_state["turn_records"] if t.get("audio_file")]
+        prosody_dict = await asyncio.to_thread(analyze_session_prosody, turn_wavs, word_counts)
         summary.prosody = ProsodyTelemetry(**prosody_dict)
 
     with open(SESSIONS_LOG_PATH, "a", encoding="utf-8") as f:
@@ -246,10 +379,14 @@ async def finalize_session(payload: dict):
 @app.get("/api/sessions/audio/{session_id}")
 async def stream_session_audio(session_id: str, _: str = Depends(require_clinician)):
     sid = validate_session_id(session_id)
-    path = os.path.join(STORAGE_DIR, sid, "master.mp3")
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Master audio recording not found.")
-    return FileResponse(path, media_type="audio/mpeg")
+    wav_path = os.path.join(STORAGE_DIR, sid, "master.wav")
+    if os.path.exists(wav_path):
+        return FileResponse(wav_path, media_type="audio/wav")
+    # Sessions finalized before PCM alignment only have the old MP3 master.
+    mp3_path = os.path.join(STORAGE_DIR, sid, "master.mp3")
+    if os.path.exists(mp3_path):
+        return FileResponse(mp3_path, media_type="audio/mpeg")
+    raise HTTPException(status_code=404, detail="Master audio recording not found.")
 
 @app.get("/api/clinician/sessions", response_model=List[IntakeSessionSummary])
 async def list_clinician_queue(_: str = Depends(require_clinician)):
