@@ -10,6 +10,14 @@ log = logging.getLogger("intake.session_store")
 DB_DIR = "storage"
 DB_PATH = os.path.join(DB_DIR, "sessions.db")
 
+# Keys stored in their own columns. Any other key in a session dict is kept in the
+# `extra` JSON column, so fields added by new features persist without a schema change.
+_COLUMN_KEYS = {
+    "session_id", "language", "region", "history", "turn_records",
+    "immediate_safety_risk", "cumulative_duration_s", "current_state",
+    "state_retries", "recording_consent", "ai_consent", "created_at", "updated_at",
+}
+
 
 class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
     """
@@ -45,6 +53,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                     state_retries INTEGER NOT NULL DEFAULT 0,
                     recording_consent INTEGER NOT NULL DEFAULT 1,
                     ai_consent INTEGER NOT NULL DEFAULT 1,
+                    extra TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -56,10 +65,14 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                 conn.execute(
                     "ALTER TABLE sessions ADD COLUMN state_retries INTEGER NOT NULL DEFAULT 0"
                 )
+            if "extra" not in columns:
+                conn.execute("ALTER TABLE sessions ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'")
             conn.commit()
 
     def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        extra = json.loads(row["extra"] or "{}")
         return {
+            **extra,
             "session_id": row["session_id"],
             "language": row["language"],
             "region": row["region"],
@@ -97,6 +110,9 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
         state_retries = int(value.get("state_retries", 0))
         recording_consent = 1 if value.get("recording_consent", True) else 0
         ai_consent = 1 if value.get("ai_consent", True) else 0
+        extra_json = json.dumps(
+            {k: v for k, v in value.items() if k not in _COLUMN_KEYS}, ensure_ascii=False
+        )
 
         with self._get_connection() as conn:
             cursor = conn.execute(
@@ -110,8 +126,8 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                 INSERT INTO sessions (
                     session_id, language, region, history, turn_records,
                     immediate_safety_risk, cumulative_duration_s, current_state,
-                    state_retries, recording_consent, ai_consent, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state_retries, recording_consent, ai_consent, extra, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     language = excluded.language,
                     region = excluded.region,
@@ -123,6 +139,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                     state_retries = excluded.state_retries,
                     recording_consent = excluded.recording_consent,
                     ai_consent = excluded.ai_consent,
+                    extra = excluded.extra,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -137,6 +154,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                     state_retries,
                     recording_consent,
                     ai_consent,
+                    extra_json,
                     created_at,
                     now,
                 ),
