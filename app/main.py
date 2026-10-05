@@ -1,6 +1,7 @@
 import os
 import re
 import json
+import time
 import shutil
 import subprocess
 import asyncio
@@ -11,15 +12,15 @@ from typing import Dict, Any, List
 
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from app.prosody import analyze_audio_prosody
 from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinician
 from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
+from app import asr, interviewer, tts
 from app.asr import transcribe_turn
 from app.crisis import assess_crisis
-from app.interviewer import generate_next_intake_question
+from app.interviewer import generate_next_intake_question, _generate_intake_closure
 from app.evaluator import evaluate_intake_session
-from app.tts import synthesize_voice_reply
 from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
 from app.session_store import SQLiteSessionStore
 
@@ -58,14 +59,37 @@ async def _warn_if_clinician_token_is_generated():
             flush=True,
         )
 
-async def _safe_tts(text: str, language: str) -> str | None:
+GREETINGS = {
+    "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
+    "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
+    "ar": "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
+    "fil": "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
+}
+
+@app.on_event("startup")
+async def _warm_up_voice_pipeline():
+    """Loads Whisper and the interviewer model and pre-synthesizes fixed prompts, in the background,
+    so the first patient does not wait on cold models or on TTS for the greeting and crisis script."""
+    fixed: List[tuple] = []
+    for lang, greeting in GREETINGS.items():
+        fixed.append((greeting, lang))
+        fixed.append((_generate_intake_closure(lang)["assistant_reply"], lang))
+        # Any tier-1 phrase returns the crisis script for that language.
+        _, resource = assess_crisis("kill myself", lang)
+        if resource:
+            fixed.append((resource["spoken_message"], lang))
+    asyncio.create_task(asyncio.to_thread(asr.warm_up))
+    asyncio.create_task(asyncio.to_thread(interviewer.warm_up))
+    asyncio.create_task(tts.prewarm(fixed))
+
+def _speech_url(text: str, language: str) -> str | None:
+    """Starts TTS in the background and returns a URL that streams the audio while it is being made."""
     try:
-        path = await synthesize_voice_reply(text, language)
-        log.info("TTS generated successfully for lang=%s: %s", language, path)
-        return path
+        key = tts.request_speech(text, language)
     except Exception:
-        log.exception("TTS synthesis failed for language=%s; falling back to text-only", language)
+        log.exception("TTS could not start for language=%s; falling back to text-only", language)
         return None
+    return f"http://localhost:8000/api/tts/{key}"
 
 def validate_session_id(sid: str) -> str:
     if not sid or not re.match(r"^SES-[A-Za-z0-9_-]{6,36}$", sid):
@@ -74,20 +98,26 @@ def validate_session_id(sid: str) -> str:
 
 @app.get("/api/intake/greeting")
 async def get_greeting_audio(language: str = "en"):
-    prompts = {
-        "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
-        "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
-        "ar": "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
-        "fil": "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
-    }
-    text = prompts.get(language, prompts["en"])
-    audio_path = await _safe_tts(text, language)
-    if not audio_path:
-        return {"audio_url": None, "text": text}
-    return {
-        "audio_url": f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}",
-        "text": text
-    }
+    text = GREETINGS.get(language, GREETINGS["en"])
+    return {"audio_url": _speech_url(text, language), "text": text}
+
+@app.get("/api/tts/{key}")
+async def stream_tts_audio(key: str):
+    """Serves a finished clip from disk, or streams one that is still being synthesized."""
+    if not tts.KEY_PATTERN.match(key):
+        raise HTTPException(status_code=400, detail="Invalid audio key.")
+    cached = tts.cached_audio(key)
+    if cached:
+        return FileResponse(cached[0], media_type=cached[1])
+    job = tts.get_job(key)
+    if job is None:
+        cached = tts.cached_audio(key)
+        if cached:
+            return FileResponse(cached[0], media_type=cached[1])
+        raise HTTPException(status_code=404, detail="Audio clip not found.")
+    if not await job.wait_for_audio():
+        raise HTTPException(status_code=503, detail="Speech synthesis failed.")
+    return StreamingResponse(job.iter_bytes(), media_type=job.media_type, headers={"Cache-Control": "no-store"})
 
 @app.post("/api/intake/turn")
 async def handle_intake_turn(
@@ -120,6 +150,11 @@ async def handle_intake_turn(
     with open(turn_file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
+    timings: Dict[str, int] = {}
+    t0 = time.perf_counter()
+    def _mark(stage: str) -> None:
+        timings[stage] = round((time.perf_counter() - t0) * 1000)
+
     have_transcript = False
     try:
         # Decode to uniform 16 kHz PCM first so ASR word times and the master recording share one timeline.
@@ -128,9 +163,11 @@ async def handle_intake_turn(
         except subprocess.CalledProcessError as e:
             log.error("Could not decode turn audio for %s: %s", sid, (e.stderr or b"").decode(errors="replace").strip())
             raise HTTPException(status_code=400, detail="Could not decode the uploaded audio.")
+        _mark("decode_ms")
 
         asr_res = await asyncio.to_thread(transcribe_turn, turn_wav_path, language)
         user_transcript = asr_res["text"]
+        _mark("asr_ms")
 
         if not user_transcript:
             raise HTTPException(status_code=400, detail="No speech detected.")
@@ -146,9 +183,10 @@ async def handle_intake_turn(
             _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
 
             spoken_script = emergency_resource["spoken_message"]
-            audio_path = await _safe_tts(spoken_script, language)
-            audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
+            audio_url = _speech_url(spoken_script, language)
             SERVER_SESSIONS[sid] = session_state
+            _mark("total_ms")
+            log.info("Turn %s/%d crisis timings: %s", sid, turn_idx, timings)
 
             return {
                 "session_id": sid,
@@ -158,7 +196,8 @@ async def handle_intake_turn(
                 "session_complete": True,
                 "immediate_safety_risk": True,
                 "crisis_resource": emergency_resource,
-                "tabs_focus": "crisis_halt"
+                "tabs_focus": "crisis_halt",
+                "timings_ms": timings
             }
 
         # Co-Therapist Question Loop
@@ -172,6 +211,7 @@ async def handle_intake_turn(
             session_state.get("state_retries", 0)
         )
 
+        _mark("llm_ms")
         assistant_reply = turn_result["assistant_reply"]
         next_state = turn_result.get("next_state", "complete")
 
@@ -184,12 +224,13 @@ async def handle_intake_turn(
         session_state["current_state"] = next_state
         session_state["history"].append({"role": "assistant", "content": assistant_reply})
 
-        # Dynamic synthesis preserves voice consistency across turns
-        audio_path = await _safe_tts(assistant_reply, language)
-        audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
+        # Speech is synthesized in the background and streamed, so the reply is not held back by TTS.
+        audio_url = _speech_url(assistant_reply, language)
 
         _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
         SERVER_SESSIONS[sid] = session_state
+        _mark("total_ms")
+        log.info("Turn %s/%d timings: %s", sid, turn_idx, timings)
 
         return {
             "session_id": sid,
@@ -198,7 +239,8 @@ async def handle_intake_turn(
             "audio_url": audio_url,
             "tabs_focus": session_state["current_state"],
             "session_complete": turn_result.get("session_complete", False),
-            "immediate_safety_risk": session_state["immediate_safety_risk"]
+            "immediate_safety_risk": session_state["immediate_safety_risk"],
+            "timings_ms": timings
         }
 
     except Exception as e:
