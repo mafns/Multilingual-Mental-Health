@@ -1,0 +1,85 @@
+{
+  "source": "American Psychiatric Association. Diagnostic and Statistical Manual of Mental Disorders, Fifth Edition, Text Revision (DSM-5-TR), 2022.",
+  "source_url": "https://www.psychiatry.org/psychiatrists/practice/dsm",
+  "license_note": "Original summary written for this project. It paraphrases the source and is not verbatim source text; add the licensed full text through assets/guidelines/sources/ if your institution holds a licence.",
+  "entries": [
+    {
+      "guideline_id": "DSM5-MDD-CRIT-A",
+      "title": "DSM-5-TR Major Depressive Episode Diagnostic Criteria",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "affective",
+        "functional",
+        "risk"
+      ],
+      "text": "Requires five or more of the following symptoms during a 2-week period representing a change from previous functioning, with at least one symptom being (1) depressed mood or (2) loss of interest or pleasure: depressed mood most of the day; diminished interest/pleasure in all activities; significant weight/appetite loss or gain; insomnia or hypersomnia nearly every day; psychomotor agitation or retardation; fatigue or loss of energy; feelings of worthlessness or excessive guilt; diminished ability to think or concentrate; recurrent thoughts of death or suicidal ideation without a specific plan."
+    },
+    {
+      "guideline_id": "DSM5-MDD-FUNCTIONAL",
+      "title": "DSM-5-TR Major Depressive Episode Criterion B",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "functional"
+      ],
+      "text": "The symptoms cause clinically significant distress or impairment in social, occupational, or other important areas of functioning. Not attributable to the physiological effects of a substance or another medical condition."
+    },
+    {
+      "guideline_id": "DSM5-GAD-CRIT",
+      "title": "DSM-5-TR Generalized Anxiety Disorder Criteria",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "affective",
+        "somatic"
+      ],
+      "text": "Excessive anxiety and worry occurring more days than not for at least 6 months about various events. The individual finds it difficult to control the worry. Associated with three or more of: restlessness or feeling keyed up/on edge; easily fatigued; difficulty concentrating; irritability; muscle tension; sleep disturbance."
+    },
+    {
+      "guideline_id": "DSM5-PANIC-ATTACK",
+      "title": "DSM-5-TR Panic Attack Specification",
+      "cluster": "somatic",
+      "symptom_domains": [
+        "somatic"
+      ],
+      "text": "An abrupt surge of intense fear or discomfort reaching a peak within minutes. Symptoms include palpitations, pounding heart, or accelerated heart rate; sweating; trembling or shaking; sensations of shortness of breath or smothering; feelings of choking; chest pain or discomfort; nausea or abdominal distress; dizziness, light-headedness, or feeling faint; derealization or depersonalization; fear of losing control; fear of dying; paresthesias; chills or heat sensations."
+    },
+    {
+      "guideline_id": "DSM5-SOMATIC-SSD",
+      "title": "DSM-5-TR Somatic Symptom Disorder Criteria",
+      "cluster": "somatic",
+      "symptom_domains": [
+        "somatic"
+      ],
+      "text": "One or more somatic symptoms that are distressing or result in significant disruption of daily life. Excessive thoughts, feelings, or behaviors related to the somatic symptoms or associated health concerns manifested by disproportionate and persistent thoughts about seriousness, high level of anxiety about health, or excessive time and energy devoted to symptoms."
+    },
+    {
+      "guideline_id": "DSM5-PTSD-CRIT",
+      "title": "DSM-5-TR Posttraumatic Stress Disorder Criteria (summary)",
+      "cluster": "trauma_stressor",
+      "symptom_domains": [
+        "affective",
+        "functional"
+      ],
+      "text": "Follows exposure to actual or threatened death, serious injury, or sexual violence, experienced directly, witnessed, learned about for a close person, or through repeated exposure to aversive details. Requires intrusion symptoms (memories, nightmares, flashbacks, distress at reminders), persistent avoidance of reminders, negative changes in thinking and mood (blame, persistent negative emotion, detachment, inability to feel positive emotions), and changes in arousal and reactivity (irritability, hypervigilance, startle, poor concentration, sleep disturbance), lasting more than one month and causing significant distress or impairment."
+    },
+    {
+      "guideline_id": "DSM5-ADJUSTMENT-CRIT",
+      "title": "DSM-5-TR Adjustment Disorder Criteria (summary)",
+      "cluster": "trauma_stressor",
+      "symptom_domains": [
+        "affective",
+        "functional"
+      ],
+      "text": "Emotional or behavioural symptoms that develop within three months of an identifiable stressor such as job loss, relationship breakdown, migration, or illness. The distress is out of proportion to the stressor given cultural norms, or causes significant impairment in social or occupational functioning, and does not meet criteria for another mental disorder. Symptoms resolve within six months after the stressor or its consequences end."
+    },
+    {
+      "guideline_id": "DSM5-CULTURAL-CONCEPTS",
+      "title": "DSM-5-TR Cultural Concepts of Distress (summary)",
+      "cluster": "somatic",
+      "symptom_domains": [
+        "somatic",
+        "affective"
+      ],
+      "text": "Cultural concepts of distress are the ways cultural groups experience, understand, and communicate suffering, behavioural problems, or troubling thoughts and emotions. They include cultural syndromes, cultural idioms of distress, and cultural explanations of cause. Idioms of distress such as 'thinking too much', nerves, or heart-related complaints may not map to a single DSM disorder and should be explored with the Cultural Formulation Interview rather than dismissed or over-pathologised."
+    }
+  ]
+}

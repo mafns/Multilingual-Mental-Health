@@ -8,6 +8,7 @@ from app.schemas import EvaluatorPayload, ExtractedClinicalEntity, IntakeSession
 from app.align import align_quote_to_audio
 from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, normalize_text, IDIOM_LEXICON
 from app.knowledge_base import search_clinical_evidence, format_evidence_for_prompt
+from app.citations import ground_citation
 
 log = logging.getLogger("evaluator")
 
@@ -38,8 +39,9 @@ You must evaluate every entity on TWO independent axes:
 
 ### EVIDENCE-BASED CITATION REQUIREMENT
 You MUST ground every entity using the RETRIEVED CLINICAL GUIDELINES provided in the user prompt:
-- guideline_id: Must match the canonical ID of the supporting guideline (e.g., DSM5-MDD-CRIT-A, CSSRS-LVL-1-PASSIVE, CROSS-CULT-SOMATIZATION).
-- evidence_citation: Cite the specific criterion or phrasing from the guideline justifying your severity and risk assignment.
+- guideline_id: Must be one of the ALLOWED guideline_id VALUES listed after the retrieved guidelines (e.g., DSM5-MDD-CRIT-A, CSSRS-LVL-1-PASSIVE, CROSS-CULT-SOMATIZATION). Never invent an ID.
+- evidence_citation: Quote the specific criterion or phrasing from that guideline's RELEVANT TEXT, word for word, that justifies your severity and risk assignment.
+Both fields are mandatory for every entity. Citations that do not match the guideline text are replaced automatically and marked for clinician attention.
 """
 
 def evaluate_intake_session(
@@ -94,6 +96,16 @@ FULL DIALOGUE TRANSCRIPT:
         else:
             final_risk = ent.safety_risk
 
+        citation = ground_citation(
+            guideline_id=ent.guideline_id,
+            evidence_citation=ent.evidence_citation,
+            symptom_domain=ent.symptom_domain,
+            safety_risk=final_risk,
+            context=f"{ent.english_translation} {ent.contextual_justification}",
+            evidence_hits=evidence_hits,
+            search=lambda q: search_clinical_evidence(q, top_k=3),
+        )
+
         ranked_flags.append(ClinicalFlag(
             flag_id=f"FLAG-{session_id}-{idx:02d}",
             turn_idx=alignment.get("turn_idx"),
@@ -106,8 +118,7 @@ FULL DIALOGUE TRANSCRIPT:
             verbatim_quote=ent.verbatim_quote,
             english_translation=ent.english_translation,
             contextual_justification=ent.contextual_justification,
-            guideline_id=ent.guideline_id,
-            evidence_citation=ent.evidence_citation,
+            **citation,
             audio_start=alignment["audio_start"],
             audio_end=alignment["audio_end"],
             verified_in_audio=alignment["verified"]
