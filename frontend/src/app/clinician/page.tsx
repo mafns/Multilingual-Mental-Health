@@ -45,6 +45,7 @@ interface IntakeSessionSummary {
   patient_language: string;
   total_turns: number;
   immediate_safety_risk: boolean;
+  safety_review_required?: boolean;
   summary_narrative: string;
   transcript: string;
   ranked_flags: ClinicalFlag[];
@@ -346,7 +347,7 @@ export default function ClinicianDashboard() {
             >
               {sessions.map((s) => (
                 <option key={s.session_id} value={s.session_id}>
-                  {s.immediate_safety_risk ? "⚠ " : ""}{s.session_id} ({s.patient_language.toUpperCase()})
+                  {s.immediate_safety_risk ? "⚠ " : s.safety_review_required ? "◆ " : ""}{s.session_id} ({s.patient_language.toUpperCase()})
                 </option>
               ))}
             </select>
@@ -383,6 +384,9 @@ export default function ClinicianDashboard() {
                   <span>Immediate Risk: <strong className={sessionData.immediate_safety_risk ? "text-rose-400" : "text-emerald-400"}>
                     {sessionData.immediate_safety_risk ? "CRITICAL TRIGGERED" : "CLEAR"}
                   </strong></span>
+                  {sessionData.safety_review_required && (
+                    <span>Safety Check: <strong className="text-amber-400">REVIEW NEEDED</strong></span>
+                  )}
                 </div>
               </section>
 
