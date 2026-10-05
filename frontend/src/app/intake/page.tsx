@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef } from "react";
+import React, { useState, useRef, useEffect } from "react";
 import { Mic, Square, PhoneCall, ShieldAlert, CheckCircle2, Loader2, Volume2 } from "lucide-react";
 
 interface CrisisResource {
@@ -30,6 +30,35 @@ export default function PatientIntake() {
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const activeAudioPlayerRef = useRef<HTMLAudioElement | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+
+  // One microphone stream for the whole session: asking for it again on every turn costs
+  // a noticeable delay before recording actually starts, and can clip the first words.
+  const getMicStream = async () => {
+    const live = micStreamRef.current?.getAudioTracks().some((t) => t.readyState === "live");
+    if (micStreamRef.current && live) return micStreamRef.current;
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+    micStreamRef.current = stream;
+    return stream;
+  };
+
+  const releaseMic = () => {
+    micStreamRef.current?.getTracks().forEach((track) => track.stop());
+    micStreamRef.current = null;
+  };
+
+  useEffect(() => releaseMic, []);
+
+  useEffect(() => {
+    if (crisisHalt || sessionCompleted) releaseMic();
+  }, [crisisHalt, sessionCompleted]);
 
   const playAudio = (url: string) => {
     if (!url) return;
@@ -39,7 +68,9 @@ export default function PatientIntake() {
     }
 
     console.log("🔊 Attempting playback for:", url);
+    // The backend streams replies while they are synthesized, so playback starts on the first bytes.
     const audio = new Audio(url);
+    audio.preload = "auto";
     activeAudioPlayerRef.current = audio;
     setCurrentlyPlayingUrl(url);
 
@@ -90,16 +121,19 @@ export default function PatientIntake() {
 
   const startRecording = async () => {
     audioChunksRef.current = [];
+    // Stop the assistant's voice so it does not bleed into the patient's recording.
+    activeAudioPlayerRef.current?.pause();
+    setCurrentlyPlayingUrl(null);
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      
+      const stream = await getMicStream();
+
       const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
         ? "audio/webm;codecs=opus"
         : MediaRecorder.isTypeSupported("audio/mp4")
         ? "audio/mp4"
         : "audio/webm";
 
-      const mediaRecorder = new MediaRecorder(stream, { mimeType });
+      const mediaRecorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 64000 });
       mediaRecorderRef.current = mediaRecorder;
 
       mediaRecorder.ondataavailable = (e) => {
@@ -109,7 +143,6 @@ export default function PatientIntake() {
       mediaRecorder.onstop = async () => {
         const audioBlob = new Blob(audioChunksRef.current, { type: mimeType });
         await submitTurn(audioBlob);
-        stream.getTracks().forEach((track) => track.stop());
       };
 
       mediaRecorder.start();
@@ -154,6 +187,7 @@ export default function PatientIntake() {
 
       const data = await res.json();
       console.log("Turn response:", data);
+      if (data.timings_ms) console.info("Turn timings (ms):", data.timings_ms);
 
       if (data.immediate_safety_risk && data.crisis_resource) {
         setCrisisHalt(data.crisis_resource);
