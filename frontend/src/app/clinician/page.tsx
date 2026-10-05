@@ -52,46 +52,169 @@ interface IntakeSessionSummary {
   prosody?: ProsodyTelemetry;
 }
 
+const API_BASE = "http://localhost:8000";
+const TOKEN_STORAGE_KEY = "clinician_token";
+
+interface ReviewDraft {
+  is_warranted: boolean;
+  revised_symptom_severity: "" | ClinicalFlag["symptom_severity"];
+  revised_safety_risk: "" | ClinicalFlag["safety_risk"];
+  clinician_notes: string;
+  status: "idle" | "saving" | "saved" | "error";
+  error?: string;
+}
+
+const emptyDraft = (): ReviewDraft => ({
+  is_warranted: true,
+  revised_symptom_severity: "",
+  revised_safety_risk: "",
+  clinician_notes: "",
+  status: "idle",
+});
+
 export default function ClinicianDashboard() {
-  const [sessions, setSessions] = useState<string[]>([]);
+  const [token, setToken] = useState<string>("");
+  const [tokenInput, setTokenInput] = useState<string>("");
+  const [authError, setAuthError] = useState<string>("");
+  const [sessions, setSessions] = useState<IntakeSessionSummary[]>([]);
   const [selectedSessionId, setSelectedSessionId] = useState<string>("");
-  const [sessionData, setSessionData] = useState<IntakeSessionSummary | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
+  const [audioSrc, setAudioSrc] = useState<string>("");
+  const [reviews, setReviews] = useState<Record<string, ReviewDraft>>({});
 
-  useEffect(() => {
-    fetchSessions();
-  }, []);
+  const sessionData = sessions.find((s) => s.session_id === selectedSessionId) ?? null;
 
-  const fetchSessions = async () => {
-    try {
-      const res = await fetch("http://localhost:8000/api/sessions");
-      if (res.ok) {
-        const data = await res.json();
-        setSessions(data.sessions || []);
-        if (data.sessions?.length > 0 && !selectedSessionId) {
-          loadSession(data.sessions[0]);
-        }
-      }
-    } catch (e) {
-      console.error("Failed to load sessions:", e);
-    }
+  const authHeaders = (t: string) => ({ Authorization: `Bearer ${t}` });
+
+  const signOut = (message = "") => {
+    try { sessionStorage.removeItem(TOKEN_STORAGE_KEY); } catch {}
+    setToken("");
+    setSessions([]);
+    setSelectedSessionId("");
+    setAuthError(message);
   };
 
-  const loadSession = async (id: string) => {
+  const fetchSessions = async (t: string) => {
     setLoading(true);
-    setSelectedSessionId(id);
     try {
-      const res = await fetch(`http://localhost:8000/api/sessions/${id}`);
-      if (res.ok) {
-        const data = await res.json();
-        setSessionData(data);
+      const res = await fetch(`${API_BASE}/api/clinician/sessions`, { headers: authHeaders(t) });
+      if (res.status === 401) {
+        signOut("That clinician token was rejected. Check the token printed in the backend log.");
+        return;
       }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data: IntakeSessionSummary[] = await res.json();
+      setToken(t);
+      setAuthError("");
+      try { sessionStorage.setItem(TOKEN_STORAGE_KEY, t); } catch {}
+      setSessions(data);
+      setSelectedSessionId((current) =>
+        data.some((s) => s.session_id === current) ? current : data[0]?.session_id ?? ""
+      );
     } catch (e) {
-      console.error("Error loading session:", e);
+      console.error("Failed to load sessions:", e);
+      setAuthError("Could not reach the backend at " + API_BASE + ".");
     } finally {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    let saved: string | null = null;
+    try { saved = sessionStorage.getItem(TOKEN_STORAGE_KEY); } catch {}
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    if (saved) fetchSessions(saved);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // The audio route requires the bearer token, which an <audio src> can't send, so load it as a blob.
+  useEffect(() => {
+    if (!token || !sessionData?.audio_url) return;
+    let objectUrl = "";
+    let cancelled = false;
+    fetch(sessionData.audio_url, { headers: authHeaders(token) })
+      .then((res) => (res.ok ? res.blob() : null))
+      .then((blob) => {
+        if (cancelled || !blob) return;
+        objectUrl = URL.createObjectURL(blob);
+        setAudioSrc(objectUrl);
+      })
+      .catch((e) => console.error("Failed to load session audio:", e));
+    return () => {
+      cancelled = true;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      setAudioSrc("");
+    };
+  }, [token, sessionData?.audio_url]);
+
+  const reviewKey = (sid: string, fid: string) => `${sid}::${fid}`;
+
+  const updateDraft = (key: string, patch: Partial<ReviewDraft>) =>
+    setReviews((prev) => ({ ...prev, [key]: { ...(prev[key] ?? emptyDraft()), ...patch } }));
+
+  const submitReview = async (sid: string, flag: ClinicalFlag) => {
+    const key = reviewKey(sid, flag.flag_id);
+    const draft = reviews[key] ?? emptyDraft();
+    updateDraft(key, { status: "saving", error: undefined });
+    try {
+      const res = await fetch(`${API_BASE}/api/clinician/review`, {
+        method: "POST",
+        headers: { ...authHeaders(token), "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: sid,
+          flag_id: flag.flag_id,
+          is_warranted: draft.is_warranted,
+          revised_symptom_severity: draft.revised_symptom_severity || null,
+          revised_safety_risk: draft.revised_safety_risk || null,
+          clinician_notes: draft.clinician_notes,
+        }),
+      });
+      if (res.status === 401) {
+        signOut("Your clinician token is no longer valid. Sign in again.");
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      updateDraft(key, { status: "saved" });
+    } catch (e) {
+      console.error("Failed to submit review:", e);
+      updateDraft(key, { status: "error", error: "Review was not saved. Try again." });
+    }
+  };
+
+  if (!token) {
+    return (
+      <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-6">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (tokenInput.trim()) fetchSessions(tokenInput.trim());
+          }}
+          className="w-full max-w-sm bg-slate-900/70 border border-slate-800 rounded-xl p-6 space-y-4"
+        >
+          <h1 className="text-lg font-bold text-white">Clinician sign in</h1>
+          <p className="text-xs text-slate-400">
+            Enter the clinician token. It is the CLINICIAN_TOKEN env var, or the token printed in the backend log at startup.
+          </p>
+          <input
+            type="password"
+            value={tokenInput}
+            onChange={(e) => setTokenInput(e.target.value)}
+            placeholder="Clinician token"
+            autoFocus
+            className="w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-400"
+          />
+          {authError && <p className="text-xs text-rose-400">{authError}</p>}
+          <button
+            type="submit"
+            disabled={loading || !tokenInput.trim()}
+            className="w-full bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-slate-950 font-semibold rounded-lg py-2 text-sm"
+          >
+            {loading ? "Checking..." : "Open dashboard"}
+          </button>
+        </form>
+      </main>
+    );
+  }
 
   return (
     <main className="min-h-screen bg-slate-950 text-slate-100 p-6 md:p-10">
@@ -112,13 +235,27 @@ export default function ClinicianDashboard() {
             <label className="text-xs uppercase font-medium text-slate-400">Session:</label>
             <select
               value={selectedSessionId}
-              onChange={(e) => loadSession(e.target.value)}
+              onChange={(e) => setSelectedSessionId(e.target.value)}
               className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-slate-200 focus:outline-none focus:ring-1 focus:ring-teal-400"
             >
               {sessions.map((s) => (
-                <option key={s} value={s}>{s}</option>
+                <option key={s.session_id} value={s.session_id}>
+                  {s.immediate_safety_risk ? "⚠ " : ""}{s.session_id} ({s.patient_language.toUpperCase()})
+                </option>
               ))}
             </select>
+            <button
+              onClick={() => fetchSessions(token)}
+              className="text-xs text-slate-400 hover:text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5"
+            >
+              Refresh
+            </button>
+            <button
+              onClick={() => signOut()}
+              className="text-xs text-slate-400 hover:text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5"
+            >
+              Sign out
+            </button>
           </div>
         </header>
 
@@ -211,6 +348,7 @@ export default function ClinicianDashboard() {
               {/* Full Transcript */}
               <section className="bg-slate-900/60 border border-slate-800 rounded-xl p-5 shadow-sm">
                 <h2 className="text-xs uppercase font-bold tracking-wider text-slate-400 mb-3">Verbatim Intake Transcript</h2>
+                {audioSrc && <audio controls src={audioSrc} className="w-full mb-3" />}
                 <div className="p-3 bg-slate-950/70 border border-slate-800/80 rounded-lg text-sm text-slate-300 font-mono leading-relaxed">
                   {sessionData.transcript || "No transcript recorded for this session."}
                 </div>
@@ -284,6 +422,75 @@ export default function ClinicianDashboard() {
                       )}
                       <p className="text-slate-400 text-[10px] leading-normal">{flag.evidence_citation}</p>
                     </div>
+
+                    {/* Clinician Review */}
+                    {(() => {
+                      const key = reviewKey(sessionData.session_id, flag.flag_id);
+                      const draft = reviews[key] ?? emptyDraft();
+                      return (
+                        <div className="border-t border-slate-800/80 pt-2 space-y-2 text-[11px]">
+                          <div className="flex gap-3 text-slate-300">
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="radio"
+                                checked={draft.is_warranted}
+                                onChange={() => updateDraft(key, { is_warranted: true, status: "idle" })}
+                              />
+                              Warranted
+                            </label>
+                            <label className="flex items-center gap-1">
+                              <input
+                                type="radio"
+                                checked={!draft.is_warranted}
+                                onChange={() => updateDraft(key, { is_warranted: false, status: "idle" })}
+                              />
+                              Not warranted
+                            </label>
+                          </div>
+                          <div className="flex gap-2">
+                            <select
+                              value={draft.revised_symptom_severity}
+                              onChange={(e) => updateDraft(key, { revised_symptom_severity: e.target.value as ReviewDraft["revised_symptom_severity"], status: "idle" })}
+                              className="flex-1 bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200"
+                            >
+                              <option value="">Severity: keep</option>
+                              <option value="low">Severity: low</option>
+                              <option value="moderate">Severity: moderate</option>
+                              <option value="severe">Severity: severe</option>
+                            </select>
+                            <select
+                              value={draft.revised_safety_risk}
+                              onChange={(e) => updateDraft(key, { revised_safety_risk: e.target.value as ReviewDraft["revised_safety_risk"], status: "idle" })}
+                              className="flex-1 bg-slate-950 border border-slate-700 rounded px-1.5 py-1 text-slate-200"
+                            >
+                              <option value="">Risk: keep</option>
+                              <option value="none">Risk: none</option>
+                              <option value="review">Risk: review</option>
+                              <option value="urgent">Risk: urgent</option>
+                            </select>
+                          </div>
+                          <textarea
+                            value={draft.clinician_notes}
+                            onChange={(e) => updateDraft(key, { clinician_notes: e.target.value, status: "idle" })}
+                            placeholder="Clinician notes"
+                            rows={2}
+                            className="w-full bg-slate-950 border border-slate-700 rounded px-2 py-1 text-slate-200"
+                          />
+                          <div className="flex items-center justify-between">
+                            <span className={draft.status === "error" ? "text-rose-400" : "text-emerald-400"}>
+                              {draft.status === "saved" ? "Review saved" : draft.status === "error" ? draft.error : ""}
+                            </span>
+                            <button
+                              onClick={() => submitReview(sessionData.session_id, flag)}
+                              disabled={draft.status === "saving"}
+                              className="bg-teal-500 hover:bg-teal-400 disabled:opacity-50 text-slate-950 font-semibold rounded px-2.5 py-1"
+                            >
+                              {draft.status === "saving" ? "Saving..." : "Submit review"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
                 ))}
               </div>
@@ -291,9 +498,9 @@ export default function ClinicianDashboard() {
 
           </div>
         ) : (
-          <div className="py-20 text-center text-slate-500">No active session found. Complete an intake consultation to view telemetry.</div>
+          <div className="py-20 text-center text-slate-500">No finalized sessions yet. Complete an intake consultation to view telemetry.</div>
         )}
       </div>
     </main>
   );
-}
+}
