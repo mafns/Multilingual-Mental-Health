@@ -32,6 +32,9 @@ interface ClinicalFlag {
   contextual_justification: string;
   guideline_id: string;
   evidence_citation: string;
+  guideline_title?: string;
+  guideline_source?: string;
+  citation_status?: "verified" | "excerpt_substituted" | "guideline_reassigned";
   audio_start: number;
   audio_end: number;
   verified_in_audio: boolean;
@@ -267,7 +270,18 @@ export default function ClinicianDashboard() {
                       <div className="flex items-center gap-1.5 text-teal-400 font-mono text-[10px]">
                         <span>📜</span>
                         <strong>{flag.guideline_id}</strong>
+                        {flag.citation_status && flag.citation_status !== "verified" && (
+                          <span
+                            className="bg-amber-500/10 text-amber-400 px-1.5 py-0.5 rounded font-sans"
+                            title="The model's citation did not match the guideline text, so the guideline excerpt is shown instead."
+                          >
+                            {flag.citation_status === "guideline_reassigned" ? "guideline auto-assigned" : "excerpt auto-quoted"}
+                          </span>
+                        )}
                       </div>
+                      {flag.guideline_title && (
+                        <p className="text-slate-300 text-[10px]" title={flag.guideline_source}>{flag.guideline_title}</p>
+                      )}
                       <p className="text-slate-400 text-[10px] leading-normal">{flag.evidence_citation}</p>
                     </div>
                   </div>
