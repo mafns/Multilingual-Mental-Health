@@ -2,32 +2,7 @@ import re
 import unicodedata
 from typing import List, Tuple, Optional
 
-# --- Localized Emergency Directives ---
-CRISIS_RESOURCES = {
-    "en": {
-        "spoken_message": "I want to pause our conversation because your safety is what matters most right now. Please connect with a crisis counselor immediately. In the US, dial or text 988. Free, confidential help is available 24/7.",
-        "helpline_name": "Suicide & Crisis Lifeline",
-        "helpline_number": "988",
-    },
-    "hi": {
-        "spoken_message": "मैं आपकी बात यहीं रोकना चाहता हूँ क्योंकि इस समय आपकी सुरक्षा सबसे ज़रूरी है। कृपया तुरंत सहायता हेल्पलाइन से संपर्क करें। भारत में राष्ट्रीय मानसिक स्वास्थ्य हेल्पलाइन टेली-मानस 14416 या 1800-891-4416 पर कॉल करें।",
-        "helpline_name": "Tele-MANAS / Kiran Helpline",
-        "helpline_number": "14416 / 1800-599-0019",
-    },
-    "ar": {
-        "spoken_message": "أريد أن نتوقف هنا لأن سلامتك هي الأهم بالنسبة لنا الآن. يُرجى التواصل فوراً مع خط الدعم النفسي والطوارئ في منطقتك للحصول على مساعدة سرية وفورية.",
-        "helpline_name": "National Mental Health Support Line",
-        "helpline_number": "800-4673 (UAE) / Local Emergency Services",
-    },
-    "fil": {
-        "spoken_message": "Nais kong itigil muna ang ating pag-uusap dahil ang iyong kaligtasan ang pinakamahalaga. Mangyaring kumontak agad sa National Center for Mental Health Crisis Hotline sa 1553.",
-        "helpline_name": "NCMH Crisis Hotline",
-        "helpline_number": "1553 / 0917-899-8727",
-    }
-}
-
-def get_crisis_resource(language: str = "en") -> dict:
-    return CRISIS_RESOURCES.get(language, CRISIS_RESOURCES["en"])
+from app.regions import get_crisis_resource
 
 def normalize_text(text: str) -> str:
     """Normalize unicode, strip Arabic diacritics, and normalize letter variants."""
@@ -72,8 +47,9 @@ TIER_2_CHECK_PHRASES = [
     "تعبت من كل شي", "الحياه ما لها داعي"
 ]
 
-def assess_crisis(raw_text: str, language: str = "en") -> Tuple[str, Optional[dict]]:
+def assess_crisis(raw_text: str, language: str = "en", region: Optional[str] = None) -> Tuple[str, Optional[dict]]:
     """Evaluates text against safety criteria.
+    Crisis resources come from the deployment region (or `region`), not the language.
     Returns:
       ('crisis', resource_dict) -> Explicit acute suicidal risk.
       ('check', None)           -> Passive/ambiguous distress.
@@ -92,7 +68,7 @@ def assess_crisis(raw_text: str, language: str = "en") -> Tuple[str, Optional[di
     # Tier 1 Check
     for phrase in TIER_1_CRISIS_PHRASES:
         if phrase in padded:
-            return "crisis", get_crisis_resource(language)
+            return "crisis", get_crisis_resource(language, region)
 
     # Tier 2 Check
     for phrase in TIER_2_CHECK_PHRASES:
@@ -100,7 +76,6 @@ def assess_crisis(raw_text: str, language: str = "en") -> Tuple[str, Optional[di
             return "check", None
 
     return "safe", None
-
 # --- Tier-2 follow-up: one direct, gentle safety question (C-SSRS screener style) ---
 # Asking directly about suicidal thoughts does not raise risk; it is how a clinician would follow up.
 # Non-English wording needs native-speaker review before deployment.

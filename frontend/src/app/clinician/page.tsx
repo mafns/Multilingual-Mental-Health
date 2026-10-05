@@ -68,6 +68,10 @@ interface IntakeSessionSummary {
   ranked_flags: ClinicalFlag[];
   audio_url?: string;
   prosody?: ProsodyTelemetry;
+  deployment_region?: string | null;
+  recording_consent?: boolean | null;
+  ai_consent?: boolean | null;
+  consent_version?: string | null;
 }
 
 const API_BASE = "http://localhost:8000";
@@ -397,6 +401,12 @@ export default function ClinicianDashboard() {
                 <p className="text-sm text-slate-300 leading-relaxed">{sessionData.summary_narrative}</p>
                 <div className="mt-4 flex gap-4 text-xs text-slate-400 border-t border-slate-800/80 pt-3">
                   <span>Language: <strong className="text-slate-200">{sessionData.patient_language.toUpperCase()}</strong></span>
+                  {sessionData.deployment_region && (
+                    <span>Region: <strong className="text-slate-200">{sessionData.deployment_region}</strong></span>
+                  )}
+                  <span>Consent: <strong className={sessionData.recording_consent && sessionData.ai_consent ? "text-emerald-400" : "text-amber-400"}>
+                    {sessionData.recording_consent && sessionData.ai_consent ? `RECORDED${sessionData.consent_version ? ` (v${sessionData.consent_version})` : ""}` : "NOT ON FILE"}
+                  </strong></span>
                   <span>Turns: <strong className="text-slate-200">{sessionData.total_turns}</strong></span>
                   <span>Immediate Risk: <strong className={sessionData.immediate_safety_risk ? "text-rose-400" : "text-emerald-400"}>
                     {sessionData.immediate_safety_risk ? "CRITICAL TRIGGERED" : "CLEAR"}
@@ -574,7 +584,7 @@ export default function ClinicianDashboard() {
                     />
                   </div>
                 )}
-                <div className="p-3 bg-slate-950/70 border border-slate-800/80 rounded-lg text-sm text-slate-300 font-mono leading-relaxed">
+                <div dir="auto" className="p-3 bg-slate-950/70 border border-slate-800/80 rounded-lg text-sm text-slate-300 font-mono leading-relaxed">
                   {sessionData.transcript || "No transcript recorded for this session."}
                 </div>
               </section>
@@ -612,7 +622,7 @@ export default function ClinicianDashboard() {
 
                     {/* Verbatim Quote */}
                     <blockquote className="border-l-2 border-teal-500 pl-3 text-xs italic text-slate-200">
-                      &ldquo;{flag.verbatim_quote}&rdquo;
+                      &ldquo;<bdi>{flag.verbatim_quote}</bdi>&rdquo;
                     </blockquote>
 
                     {flag.verified_in_audio ? (
