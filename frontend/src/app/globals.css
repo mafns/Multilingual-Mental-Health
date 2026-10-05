@@ -24,3 +24,10 @@ body {
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
 }
+
+/* Arabic script: Noto Sans Arabic with system fallbacks. */
+[lang="ar"],
+[dir="rtl"] {
+  font-family: var(--font-noto-arabic), "Noto Sans Arabic", Tahoma, sans-serif;
+  line-height: 1.8;
+}

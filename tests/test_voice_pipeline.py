@@ -113,7 +113,7 @@ def _post_turn(p, session_id, language="en"):
     return p.client.post(
         "/api/intake/turn",
         files={"file": ("voice_turn.webm", p.clip, "audio/webm")},
-        data={"language": language, "session_id": session_id},
+        data={"language": language, "session_id": session_id, "recording_consent": "true", "ai_consent": "true"},
     )
 
 
@@ -380,3 +380,24 @@ def test_plain_turns_do_not_flag_safety(pipeline):
     state = pipeline.main.SERVER_SESSIONS[sid]
     assert state["safety_review_required"] is False
     assert state["safety_events"] == []
+
+
+def test_locale_config_reports_region(pipeline, monkeypatch):
+    monkeypatch.setenv("DEPLOYMENT_REGION", "IN")
+    body = pipeline.client.get("/api/config/locale?language=hi").json()
+    assert body["region"] == "IN"
+    assert "14416" in body["crisis_resource"]["helpline_number"]
+
+
+def test_turn_requires_consent(pipeline, monkeypatch):
+    monkeypatch.setenv("DEPLOYMENT_REGION", "IN")
+    FakeWhisper.next_segments = None
+    files = {"file": ("voice_turn.webm", pipeline.clip, "audio/webm")}
+    r = pipeline.client.post("/api/intake/turn", data={"session_id": "SES-CONSENT00001", "language": "en"}, files=files)
+    assert r.status_code == 403
+
+    r = _post_turn(pipeline, "SES-CONSENT00001")
+    assert r.status_code == 200, r.text
+    state = pipeline.main.SERVER_SESSIONS["SES-CONSENT00001"]
+    assert state["region"] == "IN" and state["recording_consent"] and state["ai_consent"]
+    assert state["consent_recorded_at"]

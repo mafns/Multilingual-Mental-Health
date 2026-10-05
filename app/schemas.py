@@ -90,6 +90,10 @@ class IntakeSessionSummary(BaseModel):
     ranked_flags: List[ClinicalFlag]
     audio_url: Optional[str] = None
     prosody: Optional[ProsodyTelemetry] = None
+    deployment_region: Optional[str] = None
+    recording_consent: Optional[bool] = None
+    ai_consent: Optional[bool] = None
+    consent_version: Optional[str] = None
 
 class ClinicianReviewSubmission(BaseModel):
     session_id: str

@@ -18,7 +18,8 @@ from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinici
 from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
 from app import asr, interviewer, tts
 from app.asr import transcribe_turn
-from app.crisis import assess_crisis, classify_safety_answer, get_crisis_resource, get_safety_check_question, build_safety_flags
+from app.crisis import assess_crisis, classify_safety_answer, get_safety_check_question, build_safety_flags
+from app.regions import get_crisis_resource, get_deployment_region
 from app.interviewer import generate_next_intake_question, _generate_intake_closure
 from app.evaluator import evaluate_intake_session
 from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
@@ -48,6 +49,20 @@ FEEDBACK_LOG_PATH = "training_data_log.jsonl"
 # Session state lives in SQLite (storage/sessions.db) so it survives backend restarts.
 # Reads return a copy, so handlers must write the updated state back before returning.
 SERVER_SESSIONS = SQLiteSessionStore()
+
+# Bump when the consent wording in the frontend changes, so stored consent
+# records show which text the patient agreed to.
+CONSENT_VERSION = "2026-10-05"
+
+def _form_bool(value: str) -> bool:
+    return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+@app.on_event("startup")
+async def _log_deployment_region():
+    resource = get_crisis_resource("en")
+    log.info("Deployment region: %s (crisis line: %s %s)", resource["region"], resource["helpline_name"], resource["helpline_number"])
+    if not resource["verified"]:
+        log.warning("Crisis resources for region %s are not verified against an official source. See app/regions.py.", resource["region"])
 
 @app.on_event("startup")
 async def _warn_if_clinician_token_is_generated():
@@ -97,6 +112,15 @@ def validate_session_id(sid: str) -> str:
         raise HTTPException(status_code=400, detail="Invalid session identifier structure.")
     return sid
 
+@app.get("/api/config/locale")
+async def get_locale_config(language: str = "en"):
+    """Deployment region and its crisis resources, shown on the consent screen."""
+    return {
+        "region": get_deployment_region(),
+        "crisis_resource": get_crisis_resource(language),
+        "consent_version": CONSENT_VERSION,
+    }
+
 @app.get("/api/intake/greeting")
 async def get_greeting_audio(language: str = "en"):
     text = GREETINGS.get(language, GREETINGS["en"])
@@ -124,9 +148,14 @@ async def stream_tts_audio(key: str):
 async def handle_intake_turn(
     file: UploadFile = File(...),
     language: str = Form("en"),
-    session_id: str = Form(...)
+    session_id: str = Form(...),
+    recording_consent: str = Form("false"),
+    ai_consent: str = Form("false"),
+    consent_version: str = Form(""),
 ):
     sid = validate_session_id(session_id)
+    if not (_form_bool(recording_consent) and _form_bool(ai_consent)):
+        raise HTTPException(status_code=403, detail="Recording and AI-intake consent are required before the intake can begin.")
     session_dir = os.path.join(STORAGE_DIR, sid)
     os.makedirs(session_dir, exist_ok=True)
 
@@ -134,6 +163,11 @@ async def handle_intake_turn(
         SERVER_SESSIONS[sid] = {
             "session_id": sid,
             "language": language,
+            "region": get_deployment_region(),
+            "recording_consent": True,
+            "ai_consent": True,
+            "consent_version": consent_version or CONSENT_VERSION,
+            "consent_recorded_at": datetime.utcnow().isoformat(),
             "history": [],
             "turn_records": [],
             "immediate_safety_risk": False,
@@ -178,7 +212,7 @@ async def handle_intake_turn(
         have_transcript = True
 
         # Deterministic Crisis Triage Check
-        risk_level, emergency_resource = assess_crisis(user_transcript, language)
+        risk_level, emergency_resource = assess_crisis(user_transcript, language, session_state.get("region"))
 
         # Tier-2 follow-up: this turn answers the safety question asked on the previous turn.
         if session_state.get("awaiting_safety_answer"):
@@ -189,7 +223,7 @@ async def handle_intake_turn(
             answer = "yes" if risk_level == "check" else classify_safety_answer(user_transcript, language)
             if risk_level == "crisis" or answer == "yes":
                 event["outcome"] = "escalated"
-                risk_level, emergency_resource = "crisis", get_crisis_resource(language)
+                risk_level, emergency_resource = "crisis", get_crisis_resource(language, session_state.get("region"))
             else:
                 event["outcome"] = "denied" if answer == "no" else "unclear"
                 log.warning("Session %s safety follow-up answered (%s); continuing intake, flagged for clinician", sid, event["outcome"])
@@ -357,6 +391,10 @@ async def finalize_session(payload: dict):
         language=session_state["language"],
         immediate_risk=session_state["immediate_safety_risk"]
     )
+    summary.deployment_region = session_state.get("region")
+    summary.recording_consent = session_state.get("recording_consent")
+    summary.ai_consent = session_state.get("ai_consent")
+    summary.consent_version = session_state.get("consent_version")
 
     # Screen-detected distress always reaches the clinician, whatever the LLM evaluator found.
     safety_flags = build_safety_flags(sid, session_state.get("safety_events", []), session_state["turn_records"])

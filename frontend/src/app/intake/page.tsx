@@ -1,12 +1,22 @@
 "use client";
 
 import React, { useState, useRef, useEffect } from "react";
-import { Mic, Square, PhoneCall, ShieldAlert, CheckCircle2, Loader2, Volume2 } from "lucide-react";
+import { Mic, Square, PhoneCall, ShieldAlert, ShieldCheck, CheckCircle2, Loader2, Volume2 } from "lucide-react";
+import { isRtl, stringsFor } from "./i18n";
 
 interface CrisisResource {
+  region?: string;
   spoken_message: string;
   helpline_name: string;
   helpline_number: string;
+  helpline_hours?: string;
+  emergency_number?: string;
+}
+
+interface LocaleConfig {
+  region: string;
+  crisis_resource: CrisisResource;
+  consent_version: string;
 }
 
 interface ChatMessage {
@@ -19,6 +29,10 @@ export default function PatientIntake() {
   const [language, setLanguage] = useState("en");
   const [sessionId, setSessionId] = useState("");
   const [started, setStarted] = useState(false);
+  const [consentStep, setConsentStep] = useState(false);
+  const [recordingConsent, setRecordingConsent] = useState(false);
+  const [aiConsent, setAiConsent] = useState(false);
+  const [localeConfig, setLocaleConfig] = useState<LocaleConfig | null>(null);
   const [isRecording, setIsRecording] = useState(false);
   const [isProcessing, setIsProcessing] = useState(false);
   const [isFinalizing, setIsFinalizing] = useState(false);
@@ -59,6 +73,24 @@ export default function PatientIntake() {
   useEffect(() => {
     if (crisisHalt || sessionCompleted) releaseMic();
   }, [crisisHalt, sessionCompleted]);
+
+  const t = stringsFor(language);
+  const dir = isRtl(language) ? "rtl" : "ltr";
+
+  useEffect(() => {
+    document.documentElement.lang = language;
+    document.documentElement.dir = dir;
+  }, [language, dir]);
+
+  const openConsent = async () => {
+    setConsentStep(true);
+    try {
+      const res = await fetch(`http://localhost:8000/api/config/locale?language=${language}`);
+      if (res.ok) setLocaleConfig(await res.json());
+    } catch (e) {
+      console.error("Failed to load locale config:", e);
+    }
+  };
 
   const playAudio = (url: string) => {
     if (!url) return;
@@ -176,6 +208,9 @@ export default function PatientIntake() {
     formData.append("file", audioBlob, "voice_turn.webm");
     formData.append("language", language);
     formData.append("session_id", sessionId);
+    formData.append("recording_consent", String(recordingConsent));
+    formData.append("ai_consent", String(aiConsent));
+    formData.append("consent_version", localeConfig?.consent_version ?? "");
 
     try {
       const res = await fetch("http://localhost:8000/api/intake/turn", {
@@ -227,10 +262,71 @@ export default function PatientIntake() {
   };
 
   return (
-    <main className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
+    <main dir={dir} lang={language} className="min-h-screen bg-slate-950 text-slate-100 flex items-center justify-center p-4">
       <div className="w-full max-w-xl bg-slate-900 border border-slate-800 rounded-2xl p-6 space-y-6 shadow-xl">
         
-        {!started ? (
+        {!started && consentStep ? (
+          <div className="space-y-5 py-2">
+            <div className="flex items-center gap-2">
+              <ShieldCheck className="text-sky-400" size={22} />
+              <h1 className="text-lg font-bold text-white">{t.consentTitle}</h1>
+            </div>
+            <p className="text-xs text-slate-300 leading-relaxed">{t.consentIntro}</p>
+
+            <div className="p-3 bg-red-950/40 border border-red-500/30 rounded-xl text-xs text-red-200 space-y-1">
+              <p className="font-semibold">{t.emergencyNotice}</p>
+              {localeConfig?.crisis_resource.emergency_number && (
+                <p>
+                  {t.emergencyLabel}: <bdi className="font-bold">{localeConfig.crisis_resource.emergency_number}</bdi>
+                </p>
+              )}
+              {localeConfig?.crisis_resource.helpline_number && (
+                <p>
+                  {localeConfig.crisis_resource.helpline_name}: <bdi className="font-bold">{localeConfig.crisis_resource.helpline_number}</bdi>
+                </p>
+              )}
+            </div>
+
+            <label className="flex items-start gap-3 text-xs text-slate-200 leading-relaxed cursor-pointer">
+              <input
+                type="checkbox"
+                checked={recordingConsent}
+                onChange={(e) => setRecordingConsent(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-sky-500 shrink-0"
+              />
+              <span>{t.recordingConsent}</span>
+            </label>
+            <label className="flex items-start gap-3 text-xs text-slate-200 leading-relaxed cursor-pointer">
+              <input
+                type="checkbox"
+                checked={aiConsent}
+                onChange={(e) => setAiConsent(e.target.checked)}
+                className="mt-0.5 h-4 w-4 accent-sky-500 shrink-0"
+              />
+              <span>{t.aiConsent}</span>
+            </label>
+
+            {!(recordingConsent && aiConsent) && (
+              <p className="text-[11px] text-slate-500">{t.consentRequired}</p>
+            )}
+
+            <div className="flex justify-between gap-3">
+              <button
+                onClick={() => setConsentStep(false)}
+                className="px-4 py-2.5 border border-slate-700 text-slate-300 text-sm rounded-xl transition hover:border-slate-500"
+              >
+                {t.back}
+              </button>
+              <button
+                onClick={startSession}
+                disabled={!(recordingConsent && aiConsent)}
+                className="px-6 py-2.5 bg-sky-600 hover:bg-sky-500 disabled:opacity-50 disabled:hover:bg-sky-600 text-white text-sm font-medium rounded-xl transition"
+              >
+                {t.continue}
+              </button>
+            </div>
+          </div>
+        ) : !started ? (
           <div className="space-y-5 text-center py-6">
             <h1 className="text-xl font-bold text-white">Multilingual Voice Screening</h1>
             <p className="text-xs text-slate-400">Select your preferred language for the intake dialogue:</p>
@@ -253,7 +349,7 @@ export default function PatientIntake() {
               ))}
             </div>
             <button
-              onClick={startSession}
+              onClick={openConsent}
               className="px-6 py-2.5 bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium rounded-xl transition"
             >
               Start Consultation
@@ -263,15 +359,25 @@ export default function PatientIntake() {
           <div className="space-y-6 py-4 text-center">
             <div className="p-4 bg-red-950/60 border border-red-500/40 rounded-2xl space-y-3">
               <ShieldAlert className="text-red-400 mx-auto" size={40} />
-              <h2 className="text-lg font-bold text-white">We Want to Keep You Safe</h2>
+              <h2 className="text-lg font-bold text-white">{t.crisisTitle}</h2>
               <p className="text-xs text-red-200 leading-relaxed">{crisisHalt.spoken_message}</p>
             </div>
             <div className="bg-slate-950 border border-slate-800 p-4 rounded-xl space-y-2">
-              <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">Direct Assistance</span>
-              <p className="text-base font-bold text-sky-400 flex items-center justify-center gap-2">
-                <PhoneCall size={18} /> {crisisHalt.helpline_name}: {crisisHalt.helpline_number}
+              <span className="text-[10px] uppercase font-bold text-slate-400 tracking-wider">{t.directAssistance}</span>
+              {crisisHalt.helpline_number && (
+                <p className="text-base font-bold text-sky-400 flex items-center justify-center gap-2">
+                  <PhoneCall size={18} /> {crisisHalt.helpline_name}: <bdi>{crisisHalt.helpline_number}</bdi>
+                </p>
+              )}
+              {crisisHalt.emergency_number && (
+                <p className="text-sm font-semibold text-red-300">
+                  {t.emergencyLabel}: <bdi>{crisisHalt.emergency_number}</bdi>
+                </p>
+              )}
+              <p className="text-[11px] text-slate-500">
+                {t.availability}
+                {crisisHalt.helpline_hours ? ` (${crisisHalt.helpline_hours})` : ""}
               </p>
-              <p className="text-[11px] text-slate-500">Free, confidential support is available 24 hours a day, 7 days a week.</p>
             </div>
           </div>
         ) : sessionCompleted ? (
@@ -282,17 +388,17 @@ export default function PatientIntake() {
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="h-80 overflow-y-auto space-y-3 pr-2 text-xs">
+            <div className="h-80 overflow-y-auto space-y-3 pe-2 text-xs">
               {conversation.map((msg, i) => (
                 <div
                   key={i}
                   className={`p-3.5 rounded-xl max-w-[85%] leading-relaxed flex flex-col gap-2 ${
                     msg.role === "assistant"
                       ? "bg-slate-800 text-slate-200 self-start"
-                      : "bg-sky-600 text-white ml-auto"
+                      : "bg-sky-600 text-white ms-auto"
                   }`}
                 >
-                  <div>{msg.content}</div>
+                  <div dir="auto">{msg.content}</div>
 
                   {/* Inline Audio Pill Button on Assistant Bubbles */}
                   {msg.role === "assistant" && msg.audioUrl && (
