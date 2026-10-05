@@ -1,0 +1,38 @@
+{
+  "source": "World Health Organization. mhGAP Intervention Guide for mental, neurological and substance use disorders in non-specialized health settings, version 2.0 (2016).",
+  "source_url": "https://www.who.int/publications/i/item/9789241549790",
+  "license_note": "Original summary written for this project. It paraphrases the source and is not verbatim source text; add the licensed full text through assets/guidelines/sources/ if your institution holds a licence. The mhGAP guide is published under CC BY-NC-SA 3.0 IGO.",
+  "entries": [
+    {
+      "guideline_id": "WHO-MHGAP-DEP",
+      "title": "WHO mhGAP: Assessment of Depression (summary)",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "affective",
+        "functional",
+        "somatic"
+      ],
+      "text": "Consider depression when, for at least two weeks, a person has persistent depressed mood or markedly diminished interest or pleasure, together with several other symptoms such as disturbed sleep, change in appetite, feelings of worthlessness or excessive guilt, fatigue, reduced concentration, hopelessness, or thoughts of self-harm, and has considerable difficulty with daily work, school, domestic, or social activities. People often present with physical complaints such as aches, pains, or fatigue without a clear cause."
+    },
+    {
+      "guideline_id": "WHO-MHGAP-SUI",
+      "title": "WHO mhGAP: Self-Harm and Suicide (summary)",
+      "cluster": "affect_mood",
+      "symptom_domains": [
+        "risk"
+      ],
+      "text": "Ask about thoughts or plans of self-harm in the last month and acts of self-harm in the last year; asking about suicide does not provoke it. Imminent risk is present if there are current thoughts or plans of suicide, a history of thoughts or plans in the past month or self-harm in the past year in a person who is extremely agitated, violent, distressed, or uncommunicative. Imminent risk requires removing means, ensuring a safe environment, not leaving the person alone, and urgent specialist referral."
+    },
+    {
+      "guideline_id": "WHO-MHGAP-STRESS",
+      "title": "WHO mhGAP: Conditions Specifically Related to Stress (summary)",
+      "cluster": "trauma_stressor",
+      "symptom_domains": [
+        "affective",
+        "somatic",
+        "functional"
+      ],
+      "text": "After exposure to a potentially traumatic event or loss, many people have symptoms such as fear, sadness, sleep problems, physical complaints, or re-experiencing that usually improve over time. Assess for acute stress, grief, and post-traumatic stress disorder, offer psychological first aid, and look for depression or self-harm when symptoms persist beyond one month or cause considerable difficulty with daily functioning."
+    }
+  ]
+}

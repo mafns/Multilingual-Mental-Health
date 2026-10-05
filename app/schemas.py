@@ -4,6 +4,7 @@ from typing import List, Optional, Literal
 SymptomSeverityLevel = Literal["low", "moderate", "severe"]
 SafetyRiskLevel = Literal["none", "review", "urgent"]
 TABSCluster = Literal["trauma_stressor", "affect_mood", "behavior_coping", "somatic"]
+CitationStatus = Literal["verified", "excerpt_substituted", "guideline_reassigned"]
 
 class ProsodyTelemetry(BaseModel):
     duration_s: float = 0.0
@@ -30,8 +31,8 @@ class ExtractedClinicalEntity(BaseModel):
     safety_risk: SafetyRiskLevel = Field(..., description="Independent assessment of harm or crisis potential")
     idiom_id: Optional[str] = Field(None, description="Matching lexicon ID if this stems from a cultural idiom")
     contextual_justification: str = Field(..., description="Linguistic assessment distinguishing true distress from hyperbole")
-    guideline_id: str = Field(..., description="Canonical ID of cited clinical guideline")
-    evidence_citation: str = Field(..., description="Specific diagnostic criteria or literature excerpt validating this classification")
+    guideline_id: str = Field(..., min_length=1, description="Canonical ID of cited clinical guideline")
+    evidence_citation: str = Field(..., min_length=1, description="Specific diagnostic criteria or literature excerpt validating this classification")
 
 class EvaluatorPayload(BaseModel):
     summary_narrative: str = Field(..., description="Clinical synthesis of patient state")
@@ -49,8 +50,11 @@ class ClinicalFlag(BaseModel):
     verbatim_quote: str
     english_translation: str
     contextual_justification: str
-    guideline_id: str
-    evidence_citation: str
+    guideline_id: str = Field(..., min_length=1)
+    evidence_citation: str = Field(..., min_length=1)
+    guideline_title: Optional[str] = None
+    guideline_source: Optional[str] = None
+    citation_status: CitationStatus = "verified"
     audio_start: float = 0.0
     audio_end: float = 0.0
     verified_in_audio: bool = False
