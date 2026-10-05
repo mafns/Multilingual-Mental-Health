@@ -1,103 +1,220 @@
 import os
 import logging
-from typing import Dict, Any, List
+import subprocess
+from typing import Dict, Any, List, Optional, Sequence
 import numpy as np
-import soundfile as sf
 import librosa
 
 log = logging.getLogger("prosody")
 
-def analyze_audio_prosody(
-    audio_path: str,
-    transcript_words: int = 0
-) -> Dict[str, Any]:
+SAMPLE_RATE = 16000
+FRAME_LENGTH = 1024
+HOP_LENGTH = 256
+SILENCE_TOP_DB = 30
+# Gaps shorter than this are articulation (stops, breaths between syllables), not pauses
+MIN_PAUSE_S = 0.25
+# Gaps at least this long count as clinically significant hesitations
+HESITATION_S = 0.35
+# Pitch range 65 Hz (deep male) to 400 Hz (high female/child)
+F0_MIN_HZ = 65.0
+F0_MAX_HZ = 400.0
+MIN_VOICED_FRAMES = 20
+
+# Screening heuristics, not diagnostic cut-offs. Semitone SD is used for flat affect
+# because it is comparable across speakers with different baseline pitch.
+FLAT_AFFECT_MAX_ST = 1.5
+SLOWING_MIN_PAUSE_RATIO = 0.35
+SLOWING_MAX_WPM = 105.0
+
+
+def load_pcm16k(audio_path: str) -> np.ndarray:
+    """Decodes any recording (webm/opus, mp3, wav) to mono float32 PCM at 16 kHz."""
+    try:
+        proc = subprocess.run(
+            ["ffmpeg", "-v", "error", "-i", audio_path, "-ac", "1", "-ar", str(SAMPLE_RATE), "-f", "f32le", "-"],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        log.warning("ffmpeg decode failed for %s; falling back to librosa loader", audio_path)
+        y, _ = librosa.load(audio_path, sr=SAMPLE_RATE, mono=True)
+        return y.astype(np.float32)
+
+
+def _speech_segments(y: np.ndarray) -> List[tuple]:
+    """Returns non-silent (start, end) sample intervals, with sub-pause gaps merged."""
+    intervals = librosa.effects.split(y, top_db=SILENCE_TOP_DB, frame_length=FRAME_LENGTH, hop_length=HOP_LENGTH)
+    merged: List[list] = []
+    for start, end in intervals:
+        if merged and (start - merged[-1][1]) / SAMPLE_RATE < MIN_PAUSE_S:
+            merged[-1][1] = end
+        else:
+            merged.append([int(start), int(end)])
+    return [tuple(seg) for seg in merged]
+
+
+def _voiced_f0(y: np.ndarray, segments: Sequence[tuple]) -> np.ndarray:
+    """Pitch track over speech segments only; unvoiced frames are dropped."""
+    voiced: List[np.ndarray] = []
+    for start, end in segments:
+        chunk = y[start:end]
+        if len(chunk) < FRAME_LENGTH * 2:
+            continue
+        f0, voiced_flag, _ = librosa.pyin(
+            chunk, fmin=F0_MIN_HZ, fmax=F0_MAX_HZ, sr=SAMPLE_RATE,
+            frame_length=FRAME_LENGTH, hop_length=HOP_LENGTH,
+        )
+        values = f0[voiced_flag & ~np.isnan(f0)]
+        if values.size:
+            voiced.append(values)
+    return np.concatenate(voiced) if voiced else np.array([], dtype=np.float64)
+
+
+def _measure(y: np.ndarray, word_count: Optional[int]) -> Dict[str, Any]:
+    """Raw measurements for one recording; aggregation and flags happen later."""
+    duration = float(len(y)) / SAMPLE_RATE
+    segments = _speech_segments(y) if duration > 0 else []
+    if not segments:
+        return {"duration_s": duration, "span_s": 0.0, "speech_s": 0.0, "gaps": [], "words": word_count, "f0": np.array([])}
+
+    # Leading/trailing silence is mic dead air before and after the answer, not hesitation
+    span_s = float(segments[-1][1] - segments[0][0]) / SAMPLE_RATE
+    speech_s = float(sum(end - start for start, end in segments)) / SAMPLE_RATE
+    gaps = [float(segments[i + 1][0] - segments[i][1]) / SAMPLE_RATE for i in range(len(segments) - 1)]
+    return {
+        "duration_s": duration,
+        "span_s": span_s,
+        "speech_s": speech_s,
+        "gaps": gaps,
+        "words": word_count,
+        "f0": _voiced_f0(y, segments),
+    }
+
+
+def _summarize(measures: List[Dict[str, Any]]) -> Dict[str, Any]:
+    duration = sum(m["duration_s"] for m in measures)
+    span = sum(m["span_s"] for m in measures)
+    speech = sum(m["speech_s"] for m in measures)
+    gaps = [g for m in measures for g in m["gaps"]]
+    pause = sum(gaps)
+    f0 = np.concatenate([m["f0"] for m in measures]) if measures else np.array([])
+
+    # Speech rate is only meaningful over recordings whose word count is known
+    counted = [m for m in measures if m["words"] is not None]
+    words = sum(m["words"] for m in counted)
+    counted_span = sum(m["span_s"] for m in counted)
+    counted_speech = sum(m["speech_s"] for m in counted)
+    wpm = words / (counted_span / 60.0) if counted and counted_span > 0 else 0.0
+    articulation = words / (counted_speech / 60.0) if counted and counted_speech > 0 else 0.0
+
+    pitch_ok = f0.size >= MIN_VOICED_FRAMES
+    f0_mean = float(np.mean(f0)) if pitch_ok else 0.0
+    f0_std = float(np.std(f0)) if pitch_ok else 0.0
+    f0_std_st = float(np.std(12.0 * np.log2(f0 / np.median(f0)))) if pitch_ok else 0.0
+
+    return {
+        "duration_s": round(duration, 2),
+        "speech_duration_s": round(speech, 2),
+        "pause_duration_s": round(pause, 2),
+        "pause_ratio": round(pause / span, 3) if span > 0 else 0.0,
+        "pause_to_speech_ratio": round(pause / speech, 3) if speech > 0 else 0.0,
+        "pause_count": sum(1 for g in gaps if g >= HESITATION_S),
+        "mean_pause_s": round(pause / len(gaps), 2) if gaps else 0.0,
+        "longest_pause_s": round(max(gaps), 2) if gaps else 0.0,
+        "word_count": words,
+        "words_per_minute": round(wpm, 1),
+        "articulation_wpm": round(articulation, 1),
+        "f0_mean_hz": round(f0_mean, 1),
+        "f0_std_hz": round(f0_std, 1),
+        "f0_std_semitones": round(f0_std_st, 2),
+        "pitch_cov_percent": round(f0_std / f0_mean * 100, 1) if f0_mean > 0 else 0.0,
+        "voiced_frames": int(f0.size),
+        "_pitch_ok": pitch_ok,
+    }
+
+
+def _clinical_flags(summary: Dict[str, Any]) -> Dict[str, Any]:
+    pitch_ok = summary.pop("_pitch_ok")
+    flat_affect = bool(pitch_ok and summary["f0_std_semitones"] < FLAT_AFFECT_MAX_ST)
+    slowing = bool(
+        summary["word_count"] > 0
+        and summary["pause_ratio"] > SLOWING_MIN_PAUSE_RATIO
+        and summary["words_per_minute"] < SLOWING_MAX_WPM
+    )
+
+    insights: List[str] = []
+    if summary["speech_duration_s"] < 1.0:
+        insights.append("Insufficient patient speech to compute prosody telemetry.")
+    else:
+        if not pitch_ok:
+            insights.append("Too little voiced speech for a reliable pitch estimate.")
+        elif flat_affect:
+            insights.append(
+                f"Narrow pitch modulation ({summary['f0_std_semitones']} semitone SD), consistent with flat or restricted affect."
+            )
+        if slowing:
+            insights.append(
+                f"Pauses fill {round(summary['pause_ratio'] * 100, 1)}% of speaking time at {summary['words_per_minute']} WPM, "
+                "indicating potential psychomotor slowing."
+            )
+        if not insights:
+            insights.append("Acoustic prosody and speech modulation fall within typical conversational parameters.")
+
+    summary["flat_affect_detected"] = flat_affect
+    summary["psychomotor_retardation_risk"] = slowing
+    summary["clinical_insights"] = insights
+    return summary
+
+
+def analyze_audio_prosody(audio_path: str, transcript_words: Optional[int] = None) -> Dict[str, Any]:
     """
-    Extracts acoustic biomarkers from patient speech:
-    - Pitch variability (F0 mean, std, coefficient of variation)
+    Extracts acoustic biomarkers from one recording of patient speech:
+    - Pitch variability (F0 mean, SD in Hz and semitones, coefficient of variation)
     - Speech rate & articulation rate
-    - Pause count, pause duration, and pause-to-speech ratio
-    - Diagnostic risk heuristics (flat affect, psychomotor retardation)
+    - Pause count, pause duration, pause ratio and pause-to-speech ratio
+    - Screening heuristics (flat affect, psychomotor slowing)
     """
     if not os.path.exists(audio_path) or os.path.getsize(audio_path) == 0:
         return _fallback_telemetry()
-
     try:
-        # Load audio at 16kHz mono
-        y, sr = librosa.load(audio_path, sr=16000, mono=True)
-        total_duration = float(len(y) / sr)
-
-        if total_duration < 1.0:
-            return _fallback_telemetry(duration=total_duration)
-
-        # 1. Voice Activity & Pause Detection (top_db=25 threshold)
-        non_silent_intervals = librosa.effects.split(y, top_db=25, frame_length=2048, hop_length=512)
-        
-        speech_samples = sum(end - start for start, end in non_silent_intervals)
-        speech_duration = float(speech_samples / sr)
-        pause_duration = max(0.0, total_duration - speech_duration)
-        pause_ratio = float(pause_duration / total_duration) if total_duration > 0 else 0.0
-
-        # Count pauses that exceed 350ms (clinically significant hesitation)
-        pause_count = 0
-        if len(non_silent_intervals) > 1:
-            for i in range(len(non_silent_intervals) - 1):
-                gap_samples = non_silent_intervals[i+1][0] - non_silent_intervals[i][1]
-                gap_sec = gap_samples / sr
-                if gap_sec >= 0.35:
-                    pause_count += 1
-
-        # 2. Speech Rate Metrics
-        wpm = round((transcript_words / (total_duration / 60.0)), 1) if total_duration > 0 else 0.0
-        articulation_wpm = round((transcript_words / (speech_duration / 60.0)), 1) if speech_duration > 0 else 0.0
-
-        # 3. Fundamental Frequency (F0 / Pitch Tracking via YIN)
-        # Pitch range 65 Hz (deep male) to 400 Hz (high female/child)
-        f0 = librosa.yin(y, fmin=65, fmax=400, sr=sr, frame_length=2048, hop_length=512)
-        voiced_f0 = f0[~np.isnan(f0)]
-
-        if len(voiced_f0) > 10:
-            f0_mean = float(np.mean(voiced_f0))
-            f0_std = float(np.std(voiced_f0))
-            pitch_cov = float((f0_std / f0_mean) * 100) if f0_mean > 0 else 0.0
-        else:
-            f0_mean = 0.0
-            f0_std = 0.0
-            pitch_cov = 0.0
-
-        # 4. Clinical Heuristics
-        # Flat Affect: Pitch SD < 18 Hz or pitch coefficient of variation < 9%
-        flat_affect = bool(len(voiced_f0) > 10 and (f0_std < 18.0 or pitch_cov < 9.0))
-        
-        # Psychomotor Retardation: Pause ratio > 35% AND overall WPM < 105
-        psychomotor_retardation = bool(pause_ratio > 0.35 or (wpm > 0 and wpm < 105.0))
-
-        clinical_insights: List[str] = []
-        if flat_affect:
-            clinical_insights.append("Blunted pitch modulation detected (F0 standard deviation < 18 Hz), consistent with flat or restricted affect.")
-        if psychomotor_retardation:
-            clinical_insights.append(f"Elevated pause-to-speech ratio ({round(pause_ratio * 100, 1)}%) or reduced speech rate, indicating potential psychomotor slowing.")
-        if not clinical_insights:
-            clinical_insights.append("Acoustic prosody and speech modulation fall within typical conversational parameters.")
-
-        return {
-            "duration_s": round(total_duration, 2),
-            "speech_duration_s": round(speech_duration, 2),
-            "pause_duration_s": round(pause_duration, 2),
-            "pause_ratio": round(pause_ratio, 3),
-            "pause_count": pause_count,
-            "words_per_minute": wpm,
-            "articulation_wpm": articulation_wpm,
-            "f0_mean_hz": round(f0_mean, 1),
-            "f0_std_hz": round(f0_std, 1),
-            "pitch_cov_percent": round(pitch_cov, 1),
-            "flat_affect_detected": flat_affect,
-            "psychomotor_retardation_risk": psychomotor_retardation,
-            "clinical_insights": clinical_insights
-        }
-
+        y = load_pcm16k(audio_path)
+        return _clinical_flags(_summarize([_measure(y, transcript_words)]))
     except Exception:
         log.exception("Error extracting acoustic prosody from %s", audio_path)
         return _fallback_telemetry()
+
+
+def analyze_session_prosody(turn_paths: Sequence[str], turn_word_counts: Sequence[Optional[int]]) -> Dict[str, Any]:
+    """
+    Session-level prosody from each patient turn recording analysed separately, so the
+    gaps between turns (interviewer speaking, mic restarts) never count as patient pauses.
+    Returns the pooled session telemetry plus a per-turn breakdown under "turns".
+    """
+    measures: List[Dict[str, Any]] = []
+    turns: List[Dict[str, Any]] = []
+    offset = 0.0
+    for idx, path in enumerate(turn_paths):
+        words = turn_word_counts[idx] if idx < len(turn_word_counts) else None
+        try:
+            m = _measure(load_pcm16k(path), words)
+        except Exception:
+            log.exception("Error extracting acoustic prosody from %s", path)
+            continue
+        measures.append(m)
+        turn = _clinical_flags(_summarize([m]))
+        turn["turn_idx"] = idx
+        turn["offset_s"] = round(offset, 2)
+        turns.append(turn)
+        offset += m["duration_s"]
+
+    if not measures:
+        return _fallback_telemetry()
+    session = _clinical_flags(_summarize(measures))
+    session["turns"] = turns
+    return session
+
 
 def _fallback_telemetry(duration: float = 0.0) -> Dict[str, Any]:
     return {
@@ -105,13 +222,20 @@ def _fallback_telemetry(duration: float = 0.0) -> Dict[str, Any]:
         "speech_duration_s": 0.0,
         "pause_duration_s": 0.0,
         "pause_ratio": 0.0,
+        "pause_to_speech_ratio": 0.0,
         "pause_count": 0,
+        "mean_pause_s": 0.0,
+        "longest_pause_s": 0.0,
+        "word_count": 0,
         "words_per_minute": 0.0,
         "articulation_wpm": 0.0,
         "f0_mean_hz": 0.0,
         "f0_std_hz": 0.0,
+        "f0_std_semitones": 0.0,
         "pitch_cov_percent": 0.0,
+        "voiced_frames": 0,
         "flat_affect_detected": False,
         "psychomotor_retardation_risk": False,
-        "clinical_insights": ["Insufficient acoustic samples to compute prosody telemetry."]
+        "clinical_insights": ["Insufficient acoustic samples to compute prosody telemetry."],
+        "turns": [],
     }

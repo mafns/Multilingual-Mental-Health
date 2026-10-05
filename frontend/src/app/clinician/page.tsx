@@ -2,21 +2,38 @@
 
 import React, { useState, useEffect } from "react";
 
-interface ProsodyTelemetry {
+interface ProsodyMetrics {
   duration_s: number;
   speech_duration_s: number;
   pause_duration_s: number;
   pause_ratio: number;
+  pause_to_speech_ratio?: number;
   pause_count: number;
+  mean_pause_s?: number;
+  longest_pause_s?: number;
+  word_count?: number;
   words_per_minute: number;
   articulation_wpm: number;
   f0_mean_hz: number;
   f0_std_hz: number;
+  f0_std_semitones?: number;
   pitch_cov_percent: number;
   flat_affect_detected: boolean;
   psychomotor_retardation_risk: boolean;
   clinical_insights: string[];
 }
+
+interface TurnProsody extends ProsodyMetrics {
+  turn_idx: number;
+  offset_s: number;
+}
+
+interface ProsodyTelemetry extends ProsodyMetrics {
+  turns?: TurnProsody[];
+}
+
+const formatClock = (seconds: number) =>
+  `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, "0")}`;
 
 interface ClinicalFlag {
   flag_id: string;
@@ -308,7 +325,10 @@ export default function ClinicianDashboard() {
                     <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
                       <span className="text-[10px] text-slate-400 uppercase font-medium">Pitch Variability</span>
                       <p className="text-lg font-bold text-white mt-1">±{sessionData.prosody.f0_std_hz} <span className="text-xs font-normal text-slate-400">Hz</span></p>
-                      <span className="text-[11px] text-slate-500">Mean: {sessionData.prosody.f0_mean_hz} Hz</span>
+                      <span className="text-[11px] text-slate-500">
+                        Mean: {sessionData.prosody.f0_mean_hz} Hz
+                        {sessionData.prosody.f0_std_semitones !== undefined && ` • ${sessionData.prosody.f0_std_semitones} st`}
+                      </span>
                     </div>
 
                     <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
@@ -320,13 +340,19 @@ export default function ClinicianDashboard() {
                     <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
                       <span className="text-[10px] text-slate-400 uppercase font-medium">Pause Ratio</span>
                       <p className="text-lg font-bold text-white mt-1">{Math.round(sessionData.prosody.pause_ratio * 100)}%</p>
-                      <span className="text-[11px] text-slate-500">{sessionData.prosody.pause_duration_s}s total pause</span>
+                      <span className="text-[11px] text-slate-500">
+                        {sessionData.prosody.pause_to_speech_ratio !== undefined
+                          ? `Pause:speech ${sessionData.prosody.pause_to_speech_ratio.toFixed(2)}`
+                          : `${sessionData.prosody.pause_duration_s}s total pause`}
+                      </span>
                     </div>
 
                     <div className="bg-slate-950/60 border border-slate-800 rounded-lg p-3">
                       <span className="text-[10px] text-slate-400 uppercase font-medium">Hesitation Latency</span>
                       <p className="text-lg font-bold text-white mt-1">{sessionData.prosody.pause_count} <span className="text-xs font-normal text-slate-400">pauses</span></p>
-                      <span className="text-[11px] text-slate-500">&gt;350ms duration</span>
+                      <span className="text-[11px] text-slate-500">
+                        &gt;350ms{sessionData.prosody.longest_pause_s ? ` • longest ${sessionData.prosody.longest_pause_s}s` : ""}
+                      </span>
                     </div>
                   </div>
 
@@ -339,6 +365,45 @@ export default function ClinicianDashboard() {
                       ))}
                     </ul>
                   </div>
+
+                  {/* Per-turn breakdown */}
+                  {sessionData.prosody.turns && sessionData.prosody.turns.length > 0 && (
+                    <div className="overflow-x-auto">
+                      <h3 className="text-[11px] font-semibold text-slate-400 uppercase mb-1">Per-Turn Telemetry</h3>
+                      <table className="w-full text-xs text-slate-300">
+                        <thead className="text-[10px] uppercase text-slate-500 text-left">
+                          <tr>
+                            <th className="py-1 pr-3 font-medium">Turn</th>
+                            <th className="py-1 pr-3 font-medium">Start</th>
+                            <th className="py-1 pr-3 font-medium">Pitch SD</th>
+                            <th className="py-1 pr-3 font-medium">WPM</th>
+                            <th className="py-1 pr-3 font-medium">Pause %</th>
+                            <th className="py-1 pr-3 font-medium">Pauses</th>
+                            <th className="py-1 font-medium">Signals</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {sessionData.prosody.turns.map((turn) => (
+                            <tr key={turn.turn_idx} className="border-t border-slate-800/80">
+                              <td className="py-1 pr-3">{turn.turn_idx + 1}</td>
+                              <td className="py-1 pr-3 font-mono">{formatClock(turn.offset_s)}</td>
+                              <td className="py-1 pr-3">
+                                {turn.f0_mean_hz > 0 ? `±${turn.f0_std_hz} Hz` : "–"}
+                              </td>
+                              <td className="py-1 pr-3">{turn.words_per_minute > 0 ? turn.words_per_minute : "–"}</td>
+                              <td className="py-1 pr-3">{Math.round(turn.pause_ratio * 100)}%</td>
+                              <td className="py-1 pr-3">{turn.pause_count}</td>
+                              <td className="py-1 space-x-1">
+                                {turn.flat_affect_detected && <span className="text-rose-300">Flat</span>}
+                                {turn.psychomotor_retardation_risk && <span className="text-amber-300">Slowed</span>}
+                                {!turn.flat_affect_detected && !turn.psychomotor_retardation_risk && <span className="text-slate-500">–</span>}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
                 </section>
               )}
 
@@ -489,4 +554,4 @@ export default function ClinicianDashboard() {
       </div>
     </main>
   );
-}
+}

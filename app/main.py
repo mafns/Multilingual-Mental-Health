@@ -13,7 +13,7 @@ from typing import Dict, Any, List
 from fastapi import Depends, FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from app.prosody import analyze_audio_prosody
+from app.prosody import analyze_session_prosody
 from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinician
 from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
 from app.asr import transcribe_turn
@@ -232,10 +232,10 @@ async def finalize_session(payload: dict):
         immediate_risk=session_state["immediate_safety_risk"]
     )
 
-    # Extract Acoustic Prosody Telemetry
-    word_count = len(summary.transcript.split()) if summary.transcript else 0
-    if os.path.exists(master_path):
-        prosody_dict = await asyncio.to_thread(analyze_audio_prosody, master_path, word_count)
+    # Extract Acoustic Prosody Telemetry per patient turn, so time between turns is not counted as pausing
+    if turn_files:
+        word_counts = [len(rec.get("words", [])) for rec in session_state["turn_records"]]
+        prosody_dict = await asyncio.to_thread(analyze_session_prosody, turn_files, word_counts)
         summary.prosody = ProsodyTelemetry(**prosody_dict)
 
     with open(SESSIONS_LOG_PATH, "a", encoding="utf-8") as f:

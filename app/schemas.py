@@ -5,20 +5,33 @@ SymptomSeverityLevel = Literal["low", "moderate", "severe"]
 SafetyRiskLevel = Literal["none", "review", "urgent"]
 TABSCluster = Literal["trauma_stressor", "affect_mood", "behavior_coping", "somatic"]
 
-class ProsodyTelemetry(BaseModel):
+class ProsodyMetrics(BaseModel):
     duration_s: float = 0.0
     speech_duration_s: float = 0.0
     pause_duration_s: float = 0.0
     pause_ratio: float = 0.0
+    pause_to_speech_ratio: float = 0.0
     pause_count: int = 0
+    mean_pause_s: float = 0.0
+    longest_pause_s: float = 0.0
+    word_count: int = 0
     words_per_minute: float = 0.0
     articulation_wpm: float = 0.0
     f0_mean_hz: float = 0.0
     f0_std_hz: float = 0.0
+    f0_std_semitones: float = 0.0
     pitch_cov_percent: float = 0.0
+    voiced_frames: int = 0
     flat_affect_detected: bool = False
     psychomotor_retardation_risk: bool = False
     clinical_insights: List[str] = []
+
+class TurnProsody(ProsodyMetrics):
+    turn_idx: int
+    offset_s: float = 0.0
+
+class ProsodyTelemetry(ProsodyMetrics):
+    turns: List[TurnProsody] = []
 
 class ExtractedClinicalEntity(BaseModel):
     verbatim_quote: str = Field(..., description="Exact substring spoken by the patient without modification")
