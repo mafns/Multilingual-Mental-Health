@@ -18,7 +18,7 @@ from app.auth import CLINICIAN_TOKEN, CLINICIAN_TOKEN_GENERATED, require_clinici
 from app.schemas import IntakeSessionSummary, ClinicianReviewSubmission, ProsodyTelemetry
 from app import asr, interviewer, tts
 from app.asr import transcribe_turn
-from app.crisis import assess_crisis
+from app.crisis import assess_crisis, classify_safety_answer, get_crisis_resource, get_safety_check_question, build_safety_flags
 from app.interviewer import generate_next_intake_question, _generate_intake_closure
 from app.evaluator import evaluate_intake_session
 from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
@@ -78,6 +78,7 @@ async def _warm_up_voice_pipeline():
         _, resource = assess_crisis("kill myself", lang)
         if resource:
             fixed.append((resource["spoken_message"], lang))
+        fixed.append((get_safety_check_question(lang), lang))
     asyncio.create_task(asyncio.to_thread(asr.warm_up))
     asyncio.create_task(asyncio.to_thread(interviewer.warm_up))
     asyncio.create_task(tts.prewarm(fixed))
@@ -139,7 +140,10 @@ async def handle_intake_turn(
             "cumulative_duration_s": 0.0,
             "cumulative_frames": 0,
             "current_state": "q1_affect",
-            "state_retries": 0
+            "state_retries": 0,
+            "safety_review_required": False,
+            "awaiting_safety_answer": False,
+            "safety_events": []
         }
 
     session_state = SERVER_SESSIONS[sid]
@@ -175,6 +179,58 @@ async def handle_intake_turn(
 
         # Deterministic Crisis Triage Check
         risk_level, emergency_resource = assess_crisis(user_transcript, language)
+
+        # Tier-2 follow-up: this turn answers the safety question asked on the previous turn.
+        if session_state.get("awaiting_safety_answer"):
+            session_state["awaiting_safety_answer"] = False
+            event = session_state["safety_events"][-1]
+            event["answer_turn_idx"] = turn_idx
+            event["answer"] = user_transcript
+            answer = "yes" if risk_level == "check" else classify_safety_answer(user_transcript, language)
+            if risk_level == "crisis" or answer == "yes":
+                event["outcome"] = "escalated"
+                risk_level, emergency_resource = "crisis", get_crisis_resource(language)
+            else:
+                event["outcome"] = "denied" if answer == "no" else "unclear"
+                log.warning("Session %s safety follow-up answered (%s); continuing intake, flagged for clinician", sid, event["outcome"])
+                # The answer is not itself a new tier-2 hit; carry on with the intake.
+                risk_level = "safe"
+
+        if risk_level == "check":
+            # Passive or ambiguous distress: flag the session for clinician review, and the first
+            # time it happens ask one gentle, direct safety question before going on.
+            session_state["safety_review_required"] = True
+            events = session_state.setdefault("safety_events", [])
+            ask_now = not any(e.get("question_asked") for e in events)
+            events.append({
+                "turn_idx": turn_idx,
+                "quote": user_transcript,
+                "question_asked": ask_now,
+                "outcome": "pending" if ask_now else "repeat",
+            })
+            log.warning("Session %s turn %d: tier-2 distress statement, flagged for clinician", sid, turn_idx)
+
+            if ask_now:
+                question = get_safety_check_question(language)
+                session_state["awaiting_safety_answer"] = True
+                session_state["history"].append({"role": "user", "content": user_transcript})
+                session_state["history"].append({"role": "assistant", "content": question})
+                _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
+                audio_url = _speech_url(question, language)
+                SERVER_SESSIONS[sid] = session_state
+                _mark("total_ms")
+                log.info("Turn %s/%d safety-check timings: %s", sid, turn_idx, timings)
+                return {
+                    "session_id": sid,
+                    "user_transcript": user_transcript,
+                    "assistant_reply": question,
+                    "audio_url": audio_url,
+                    "tabs_focus": "safety_check",
+                    "session_complete": False,
+                    "immediate_safety_risk": session_state["immediate_safety_risk"],
+                    "timings_ms": timings
+                }
+            # Asked once already this session: the flag is recorded, so continue the intake.
 
         if risk_level == "crisis":
             session_state["immediate_safety_risk"] = True
@@ -301,6 +357,13 @@ async def finalize_session(payload: dict):
         language=session_state["language"],
         immediate_risk=session_state["immediate_safety_risk"]
     )
+
+    # Screen-detected distress always reaches the clinician, whatever the LLM evaluator found.
+    safety_flags = build_safety_flags(sid, session_state.get("safety_events", []), session_state["turn_records"])
+    if safety_flags:
+        risk_order = {"urgent": 0, "review": 1, "none": 2}
+        summary.ranked_flags = sorted(safety_flags + summary.ranked_flags, key=lambda f: risk_order.get(f.safety_risk, 3))
+    summary.safety_review_required = session_state.get("safety_review_required", False)
 
     # Extract Acoustic Prosody Telemetry
     word_count = len(summary.transcript.split()) if summary.transcript else 0

@@ -70,6 +70,7 @@ class IntakeSessionSummary(BaseModel):
     patient_language: str
     total_turns: int
     immediate_safety_risk: bool
+    safety_review_required: bool = False
     summary_narrative: str
     transcript: str
     words: List[WordTimestamp] = []
