@@ -2,7 +2,6 @@ import os
 import re
 import json
 import shutil
-import glob
 import subprocess
 import asyncio
 import logging
@@ -21,6 +20,7 @@ from app.crisis import assess_crisis
 from app.interviewer import generate_next_intake_question
 from app.evaluator import evaluate_intake_session
 from app.tts import synthesize_voice_reply
+from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
 
 app = FastAPI(title="Clinical Voice Intake Platform")
 
@@ -104,6 +104,7 @@ async def handle_intake_turn(
             "turn_records": [],
             "immediate_safety_risk": False,
             "cumulative_duration_s": 0.0,
+            "cumulative_frames": 0,
             "current_state": "q1_affect",
             "state_retries": 0
         }
@@ -111,13 +112,21 @@ async def handle_intake_turn(
     session_state = SERVER_SESSIONS[sid]
     turn_idx = len(session_state["turn_records"])
     turn_file_path = os.path.join(session_dir, f"turn_{turn_idx:03d}.webm")
+    turn_wav_path = os.path.join(session_dir, f"turn_{turn_idx:03d}.wav")
 
     with open(turn_file_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
     have_transcript = False
     try:
-        asr_res = await asyncio.to_thread(transcribe_turn, turn_file_path, language)
+        # Decode to uniform 16 kHz PCM first so ASR word times and the master recording share one timeline.
+        try:
+            turn_frames = await asyncio.to_thread(normalize_to_pcm_wav, turn_file_path, turn_wav_path)
+        except subprocess.CalledProcessError as e:
+            log.error("Could not decode turn audio for %s: %s", sid, (e.stderr or b"").decode(errors="replace").strip())
+            raise HTTPException(status_code=400, detail="Could not decode the uploaded audio.")
+
+        asr_res = await asyncio.to_thread(transcribe_turn, turn_wav_path, language)
         user_transcript = asr_res["text"]
 
         if not user_transcript:
@@ -130,6 +139,8 @@ async def handle_intake_turn(
         if risk_level == "crisis":
             session_state["immediate_safety_risk"] = True
             session_state["history"].append({"role": "user", "content": user_transcript})
+            # Keep the crisis statement in the recording so clinicians can hear it.
+            _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
 
             spoken_script = emergency_resource["spoken_message"]
             audio_path = await _safe_tts(spoken_script, language)
@@ -173,9 +184,7 @@ async def handle_intake_turn(
         audio_path = await _safe_tts(assistant_reply, language)
         audio_url = f"http://localhost:8000/api/audio/{os.path.basename(audio_path)}" if audio_path else None
 
-        asr_res["cumulative_offset_s"] = session_state["cumulative_duration_s"]
-        session_state["cumulative_duration_s"] += asr_res["duration_s"]
-        session_state["turn_records"].append(asr_res)
+        _record_turn_audio(session_state, asr_res, turn_wav_path, turn_frames)
 
         return {
             "session_id": sid,
@@ -188,9 +197,28 @@ async def handle_intake_turn(
         }
 
     except Exception as e:
-        if not have_transcript and os.path.exists(turn_file_path):
-            os.remove(turn_file_path)
+        if not have_transcript:
+            for path in (turn_file_path, turn_wav_path):
+                if os.path.exists(path):
+                    os.remove(path)
         raise e
+
+def _record_turn_audio(session_state: Dict[str, Any], asr_res: Dict[str, Any], wav_path: str, frames: int) -> None:
+    """Places a turn on the master timeline using its exact sample count, not a rounded duration."""
+    offset_frames = session_state.get("cumulative_frames", 0)
+    duration_s = frames_to_seconds(frames)
+    asr_res["audio_file"] = os.path.basename(wav_path)
+    asr_res["frame_offset"] = offset_frames
+    asr_res["frame_count"] = frames
+    asr_res["cumulative_offset_s"] = frames_to_seconds(offset_frames)
+    asr_res["duration_s"] = duration_s
+    # Keep word times inside the turn so a phrase never spills into the next one.
+    for w in asr_res.get("words", []):
+        w["start"] = min(max(w["start"], 0.0), duration_s)
+        w["end"] = min(max(w["end"], w["start"]), duration_s)
+    session_state["cumulative_frames"] = offset_frames + frames
+    session_state["cumulative_duration_s"] = frames_to_seconds(offset_frames + frames)
+    session_state["turn_records"].append(asr_res)
 
 @app.post("/api/intake/finalize", response_model=IntakeSessionSummary)
 async def finalize_session(payload: dict):
@@ -201,25 +229,20 @@ async def finalize_session(payload: dict):
     session_state = SERVER_SESSIONS[sid]
     session_dir = os.path.join(STORAGE_DIR, sid)
 
-    turn_files = sorted(glob.glob(os.path.join(session_dir, "turn_*.webm")))
-    master_path = os.path.join(session_dir, "master.mp3")
+    # Only turns that made it onto the timeline go into the master, in timeline order.
+    turn_wavs = [
+        os.path.join(session_dir, t["audio_file"])
+        for t in session_state["turn_records"]
+        if t.get("audio_file")
+    ]
+    master_path = os.path.join(session_dir, "master.wav")
 
-    if turn_files:
-        concat_txt = os.path.join(session_dir, "concat.txt")
-        with open(concat_txt, "w", encoding="utf-8") as f:
-            for tf in turn_files:
-                # Windows path normalization: convert backslashes to forward slashes for FFmpeg
-                clean_path = os.path.abspath(tf).replace("\\", "/")
-                f.write(f"file '{clean_path}'\n")
-
+    if turn_wavs:
         try:
-            await asyncio.to_thread(
-                subprocess.run,
-                ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", concat_txt, "-c:a", "libmp3lame", master_path],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
-            )
+            offsets = await asyncio.to_thread(concat_pcm_wavs, turn_wavs, master_path)
+            expected = [t["frame_offset"] for t in session_state["turn_records"] if t.get("audio_file")]
+            if offsets != expected:
+                log.error("Master audio offsets %s do not match turn offsets %s for session %s", offsets, expected, sid)
         except Exception:
             log.exception("Master audio stitching failed for session %s. Continuing with evaluation.", sid)
 
@@ -246,10 +269,14 @@ async def finalize_session(payload: dict):
 @app.get("/api/sessions/audio/{session_id}")
 async def stream_session_audio(session_id: str, _: str = Depends(require_clinician)):
     sid = validate_session_id(session_id)
-    path = os.path.join(STORAGE_DIR, sid, "master.mp3")
-    if not os.path.exists(path):
-        raise HTTPException(status_code=404, detail="Master audio recording not found.")
-    return FileResponse(path, media_type="audio/mpeg")
+    wav_path = os.path.join(STORAGE_DIR, sid, "master.wav")
+    if os.path.exists(wav_path):
+        return FileResponse(wav_path, media_type="audio/wav")
+    # Sessions finalized before PCM alignment only have the old MP3 master.
+    mp3_path = os.path.join(STORAGE_DIR, sid, "master.mp3")
+    if os.path.exists(mp3_path):
+        return FileResponse(mp3_path, media_type="audio/mpeg")
+    raise HTTPException(status_code=404, detail="Master audio recording not found.")
 
 @app.get("/api/clinician/sessions", response_model=List[IntakeSessionSummary])
 async def list_clinician_queue(_: str = Depends(require_clinician)):
