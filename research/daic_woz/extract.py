@@ -67,7 +67,24 @@ def run_prosody(audio_path: str, turns) -> dict:
     return result
 
 
-def run_evaluator(session: int, turns, mode: str, keep_direct: bool) -> dict:
+def _time_limited_client(seconds: float):
+    """The app's evaluator client, but giving up after `seconds` with no retries, so one session
+    where a small model never stops generating can't stall the run. The app then falls back to
+    its keyword rules for that session, which the record notes."""
+    import instructor
+    from openai import OpenAI
+
+    client = instructor.from_openai(
+        OpenAI(base_url="http://localhost:11434/v1", api_key="ollama", timeout=seconds, max_retries=0),
+        mode=instructor.Mode.JSON,
+    )
+    create = client.chat.completions.create
+    # instructor re-asks on its own as well; one attempt keeps the limit a limit
+    client.chat.completions.create = lambda *a, **kw: create(*a, **{"max_retries": 1, **kw})
+    return client
+
+
+def run_evaluator(session: int, turns, mode: str, keep_direct: bool, llm_timeout: float = 0) -> dict:
     from app import evaluator
 
     kept = [t for t in turns if keep_direct or not t.direct_question]
@@ -81,14 +98,16 @@ def run_evaluator(session: int, turns, mode: str, keep_direct: bool) -> dict:
 
     detector = _FallbackDetector()
     evaluator.log.addHandler(detector)
-    original = evaluator._run_llm_evaluator
+    original, original_client = evaluator._run_llm_evaluator, evaluator.client
     if mode == "rules":
         evaluator._run_llm_evaluator = lambda prompt: None
+    elif llm_timeout > 0:
+        evaluator.client = _time_limited_client(llm_timeout)
     started = time.time()
     try:
         summary = evaluator.evaluate_intake_session(f"daic-{session}", dialogue, records, "en", False)
     finally:
-        evaluator._run_llm_evaluator = original
+        evaluator._run_llm_evaluator, evaluator.client = original, original_client
         evaluator.log.removeHandler(detector)
 
     return {
@@ -132,7 +151,7 @@ def process_session(job) -> bool:
         "evaluator": None,
     }
     if args.evaluator != "none":
-        record["evaluator"] = run_evaluator(session, turns, args.evaluator, args.keep_direct)
+        record["evaluator"] = run_evaluator(session, turns, args.evaluator, args.keep_direct, args.llm_timeout)
     with open(out_path, "w") as fh:
         json.dump(record, fh, indent=1, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
     log.info("[%d/%d] session %d done in %.0f s", n, total, session, time.time() - started)
@@ -149,6 +168,9 @@ def main(argv=None) -> int:
     parser.add_argument("--keep-direct", action="store_true",
                         help="Keep answers to Ellie's direct depression questions (flatters the evaluator)")
     parser.add_argument("--force", action="store_true", help="Recompute sessions already cached")
+    parser.add_argument("--llm-timeout", type=float, default=300,
+                        help="Seconds before giving up on the LLM for one session and using the keyword rules "
+                             "(0 = the app's own limits, 10 minutes x 3 tries). Default: %(default)s")
     parser.add_argument("--workers", type=int, default=1,
                         help="Sessions processed at once; use your CPU core count for a voice-only (--evaluator none) run")
     args = parser.parse_args(argv)
