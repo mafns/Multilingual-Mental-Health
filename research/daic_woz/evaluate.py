@@ -170,7 +170,15 @@ def main(argv=None) -> int:
         return 1
     feats = {s: session_features(r) for s, r in records.items() if s in labels}
     modes = {r["evaluator"]["mode"] for r in records.values() if r.get("evaluator")}
-    has_evaluator = bool(modes)
+    without_evaluator = sorted(s for s, r in records.items() if s in labels and not r.get("evaluator"))
+    # Evaluator features only mean something if every session has them; a missing one would read as "no flags"
+    has_evaluator = bool(modes) and not without_evaluator
+    if not has_evaluator:
+        feats = {s: {k: v for k, v in f.items() if not k.startswith("ev_")} for s, f in feats.items()}
+        if args.final:
+            print(f"Not scoring test: {len(without_evaluator)} sessions have no evaluator output yet. Test can only be "
+                  "scored once, so finish `python -m research.daic_woz.extract` first.")
+            return 2
     sets = {k: v for k, v in FEATURE_SETS.items() if has_evaluator or k == "voice"}
 
     dev_ids = sorted(s for s in feats if labels[s].split in ("train", "dev"))
@@ -181,7 +189,9 @@ def main(argv=None) -> int:
              f"Sessions: {len(dev_ids)} train+dev ({int(y_dev.sum())} depressed), {len(test_ids)} test available.",
              f"Depressed = PHQ-8 score >= 10. Evaluator mode: {', '.join(sorted(modes)) or 'not run'}."
              + (" **Mixed modes: Ollama was unreachable for some sessions; re-run those with --force.**" if len(modes) > 1 else ""),
-             f"Target recall for the screening model: {args.target_recall:.0%}.", "",
+             f"Target recall for the screening model: {args.target_recall:.0%}.",
+             (f"**{len(without_evaluator)} sessions have no evaluator output yet, so only voice features are used "
+              "and the baseline counts prosody flags alone.**" if without_evaluator and modes else ""), "",
              "## Train + dev (cross-validated, never tuned on test)", ""] + TABLE_HEAD
     lines += describe("Today's app (baseline)", confusion(y_dev, [baseline_flag(feats[s]) for s in dev_ids]))
 

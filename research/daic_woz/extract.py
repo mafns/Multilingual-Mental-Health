@@ -5,9 +5,12 @@ For each session this writes data/daic-woz/derived/sessions/<id>.json with:
 - pause and timing measures taken from the transcript
 - the app's evaluator flags for the participant's words (app.evaluator, unchanged)
 
-Sessions already cached are skipped, so the run can be stopped and resumed.
+Sessions already cached are skipped, so the run can be stopped and resumed. The evaluator is
+the slow part (minutes per session on a laptop), so a voice-only pass can go first and a later
+run fills in just the evaluator for those sessions.
 
     python -m research.daic_woz.extract                    # all sessions, LLM evaluator via Ollama
+    python -m research.daic_woz.extract --evaluator none   # voice only, fast
     python -m research.daic_woz.extract --evaluator rules  # keyword fallback only, no Ollama needed
     python -m research.daic_woz.extract --sessions 300 301
 """
@@ -122,20 +125,27 @@ def main(argv=None) -> int:
     missing = []
     for n, session in enumerate(sessions, 1):
         out_path = os.path.join(out_dir, f"{session}.json")
+        cached = None
         if os.path.exists(out_path) and not args.force:
-            continue
+            with open(out_path) as fh:
+                cached = json.load(fh)
+            # A session cached by a voice-only run (--evaluator none) only needs the evaluator added
+            if cached.get("evaluator") is not None or args.evaluator == "none":
+                continue
         transcript, audio = session_file(session, "TRANSCRIPT", args.root), session_file(session, "AUDIO", args.root)
         if not transcript or not audio:
             missing.append(session)
             continue
         log.info("[%d/%d] session %d", n, len(sessions), session)
         turns = build_turns(load_transcript(transcript), session)
-        record = {
+        record = cached or {
             "session": session,
             "transcript_features": transcript_pauses(turns),
             "prosody": run_prosody(audio, turns),
-            "evaluator": None if args.evaluator == "none" else run_evaluator(session, turns, args.evaluator, args.keep_direct),
+            "evaluator": None,
         }
+        if args.evaluator != "none":
+            record["evaluator"] = run_evaluator(session, turns, args.evaluator, args.keep_direct)
         with open(out_path, "w") as fh:
             json.dump(record, fh, indent=1, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
 
