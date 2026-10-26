@@ -1,0 +1,56 @@
+# DAIC-WOZ evaluation
+
+Measures how many depressed people today's app misses on the DAIC-WOZ interviews, and trains a small recall-first screening model on top of the app's own outputs. Nothing here changes `app/`.
+
+## 1. Put the data in place
+
+The dataset is licensed for research use and must never be committed. `data/` is in `.gitignore`.
+
+```
+data/daic-woz/
+  docs/        DAICWOZDepression_Documentation_AVEC2017.pdf
+  labels/      train_split_Depression_AVEC2017.csv
+               dev_split_Depression_AVEC2017.csv
+               test_split_Depression_AVEC2017.csv
+               full_test_split.csv
+  raw/300_P/   300_AUDIO.wav  300_TRANSCRIPT.csv  (300_COVAREP.csv  300_FORMANT.csv optional)
+  raw/301_P/   ...
+  derived/     written by the scripts
+```
+
+The `CLNF_*` face files are not used and can be deleted (about 80 GB). Set `DAIC_WOZ_ROOT` to use a folder elsewhere.
+
+## 2. Run today's app on every session
+
+From the repository root, with the app's requirements and `scikit-learn` installed and Ollama running as for the app:
+
+```
+pip install -r research/daic_woz/requirements.txt
+python -m research.daic_woz.extract
+```
+
+Each session is cached in `data/daic-woz/derived/sessions/<id>.json`, so the run can be stopped and resumed. `--evaluator rules` uses the app's keyword fallback without Ollama; `--sessions 300 301` limits the run. Answers to Ellie's direct depression questions ("have you been diagnosed with depression", "do you feel down") are left out of the evaluator's input unless `--keep-direct` is passed, because the app's own interview doesn't ask that way.
+
+If Ollama stops mid-run the app falls back to keyword rules for those sessions; the report says when evaluator modes are mixed, and `--force --sessions ...` redoes them.
+
+## 3. Score it
+
+```
+python -m research.daic_woz.evaluate          # train + dev, cross-validated
+python -m research.daic_woz.evaluate --final  # adds the 47 test sessions, once
+```
+
+Reports go to `data/daic-woz/derived/reports/`. They compare:
+
+- **Today's app**: flagged if the evaluator raised any moderate or severe symptom, or any safety flag, or prosody flagged flat affect or slowing.
+- **Screening model**: logistic regression on prosody, transcript timing and evaluator flag counts, with misses weighted up to 5x a false alarm. Settings, feature set and threshold (default: at least 90% recall) are chosen by repeated 5-fold cross-validation on train + dev only, then the model is refit on train + dev and applied to test.
+
+`--final` writes `test_lock.json` and refuses to score test again, because tuning after looking at test results makes them optimistic.
+
+## What the numbers do and don't show
+
+- English, US participants, lab head-mounted microphone. Not evidence for Hindi, Arabic or Filipino.
+- "Depressed" is PHQ-8 >= 10, a self-report score, recomputed from the score (the shipped binary label is wrong for session 409).
+- PHQ-8 has no self-harm item, so this says nothing about the crisis screen.
+- 14 depressed people in test: each miss moves recall by 7 points, so the report gives 95% ranges.
+- The app's audio pause detector finds almost no pauses on this audio (gaps are only ~10 dB below speech), so the transcript timing features (`tx_*`) carry the pause signal.
