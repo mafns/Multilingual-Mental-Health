@@ -31,7 +31,7 @@ python -m research.daic_woz.extract
 
 Each session is cached in `data/daic-woz/derived/sessions/<id>.json`, so the run can be stopped and resumed. `--evaluator rules` uses the app's keyword fallback without Ollama; `--sessions 300 301` limits the run. Answers to Ellie's direct depression questions ("have you been diagnosed with depression", "do you feel down") are left out of the evaluator's input unless `--keep-direct` is passed, because the app's own interview doesn't ask that way.
 
-If Ollama stops mid-run the app falls back to keyword rules for those sessions; the report says when evaluator modes are mixed, and `--force --sessions ...` redoes them.
+Each session gets `--llm-timeout` seconds with the LLM (default 300). A session that runs over, or finds Ollama down, is skipped: its voice results are saved and the next run retries only the evaluator. `evaluate --final --skip-missing` scores test without sessions that never finished, and lists them in the report.
 
 ### Short on time
 

@@ -22,6 +22,7 @@ import os
 import sys
 import tempfile
 import time
+from typing import Optional
 from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
@@ -69,8 +70,7 @@ def run_prosody(audio_path: str, turns) -> dict:
 
 def _time_limited_client(seconds: float):
     """The app's evaluator client, but giving up after `seconds` with no retries, so one session
-    where a small model never stops generating can't stall the run. The app then falls back to
-    its keyword rules for that session, which the record notes."""
+    where a small model never stops generating can't stall the run."""
     import instructor
     from openai import OpenAI
 
@@ -84,7 +84,10 @@ def _time_limited_client(seconds: float):
     return client
 
 
-def run_evaluator(session: int, turns, mode: str, keep_direct: bool, llm_timeout: float = 0) -> dict:
+def run_evaluator(session: int, turns, mode: str, keep_direct: bool, llm_timeout: float = 0) -> Optional[dict]:
+    """The app's evaluator on one session. In llm mode, returns None when the LLM didn't answer
+    (time limit or Ollama down) so the session is skipped and retried later, rather than silently
+    scored by the keyword rules."""
     from app import evaluator
 
     kept = [t for t in turns if keep_direct or not t.direct_question]
@@ -110,6 +113,8 @@ def run_evaluator(session: int, turns, mode: str, keep_direct: bool, llm_timeout
         evaluator._run_llm_evaluator, evaluator.client = original, original_client
         evaluator.log.removeHandler(detector)
 
+    if mode == "llm" and detector.fell_back:
+        return None
     return {
         "mode": "rules" if detector.fell_back else "llm",
         "seconds": round(time.time() - started, 1),
@@ -128,8 +133,9 @@ def _init_worker():
     os.chdir(REPO_ROOT)
 
 
-def process_session(job) -> bool:
-    """Caches one session. Returns False when its audio or transcript is missing."""
+def process_session(job) -> str:
+    """Caches one session. Returns "ok", "missing" (no audio or transcript) or "skipped"
+    (the LLM didn't answer in time; voice results are saved and the evaluator is retried next run)."""
     n, total, session, args = job
     out_path = os.path.join(args.root, "derived", "sessions", f"{session}.json")
     cached = None
@@ -138,10 +144,10 @@ def process_session(job) -> bool:
             cached = json.load(fh)
         # A session cached by a voice-only run (--evaluator none) only needs the evaluator added
         if cached.get("evaluator") is not None or args.evaluator == "none":
-            return True
+            return "ok"
     transcript, audio = session_file(session, "TRANSCRIPT", args.root), session_file(session, "AUDIO", args.root)
     if not transcript or not audio:
-        return False
+        return "missing"
     started = time.time()
     turns = build_turns(load_transcript(transcript), session)
     record = cached or {
@@ -150,12 +156,18 @@ def process_session(job) -> bool:
         "prosody": run_prosody(audio, turns),
         "evaluator": None,
     }
+    status = "ok"
     if args.evaluator != "none":
         record["evaluator"] = run_evaluator(session, turns, args.evaluator, args.keep_direct, args.llm_timeout)
+        if record["evaluator"] is None:
+            status = "skipped"
     with open(out_path, "w") as fh:
         json.dump(record, fh, indent=1, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
-    log.info("[%d/%d] session %d done in %.0f s", n, total, session, time.time() - started)
-    return True
+    if status == "skipped":
+        log.warning("[%d/%d] session %d skipped: no LLM answer within the time limit", n, total, session)
+    else:
+        log.info("[%d/%d] session %d done in %.0f s", n, total, session, time.time() - started)
+    return status
 
 
 def main(argv=None) -> int:
@@ -169,8 +181,8 @@ def main(argv=None) -> int:
                         help="Keep answers to Ellie's direct depression questions (flatters the evaluator)")
     parser.add_argument("--force", action="store_true", help="Recompute sessions already cached")
     parser.add_argument("--llm-timeout", type=float, default=300,
-                        help="Seconds before giving up on the LLM for one session and using the keyword rules "
-                             "(0 = the app's own limits, 10 minutes x 3 tries). Default: %(default)s")
+                        help="Seconds before giving up on the LLM for one session and skipping it until the next "
+                             "run (0 = the app's own limits, 10 minutes x 3 tries). Default: %(default)s")
     parser.add_argument("--workers", type=int, default=1,
                         help="Sessions processed at once; use your CPU core count for a voice-only (--evaluator none) run")
     args = parser.parse_args(argv)
@@ -191,10 +203,14 @@ def main(argv=None) -> int:
             results = list(pool.map(process_session, todo))
     else:
         results = [process_session(job) for job in todo]
-    missing = [s for s, found in zip(sessions, results) if not found]
+    missing = [s for s, r in zip(sessions, results) if r == "missing"]
+    skipped = [s for s, r in zip(sessions, results) if r == "skipped"]
 
     if missing:
         log.warning("No audio or transcript found for %d sessions: %s", len(missing), missing)
+    if skipped:
+        log.warning("Skipped %d sessions where the LLM didn't answer in time: %s. Running the same command again "
+                    "retries only those; add --llm-timeout 900 to give them longer.", len(skipped), skipped)
     log.info("Done. Cached sessions are in %s", out_dir)
     return 0
 

@@ -162,6 +162,8 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--final", action="store_true", help="Score the test sessions (once)")
     parser.add_argument("--rerun-test", action="store_true", help="Override the one-time test lock")
+    parser.add_argument("--skip-missing", action="store_true",
+                        help="With --final, leave out test sessions the evaluator skipped (they are listed in the report)")
     args = parser.parse_args(argv)
 
     labels, records = load_labels(args.root), load_records(args.root)
@@ -182,10 +184,14 @@ def main(argv=None) -> int:
     sets = {k: v for k, v in FEATURE_SETS.items() if all_evaluated or k == "voice"}
     dev_evaluated = [s for s in dev_ids if s in with_evaluator]
 
-    if args.final and not test_evaluated:
-        missing = sorted(set(test_ids) - with_evaluator)
+    excluded = sorted(set(test_ids) - with_evaluator)
+    if args.final and excluded and args.skip_missing:
+        test_ids = [s for s in test_ids if s in with_evaluator]
+    elif args.final and not test_evaluated:
+        missing = excluded
         print(f"Not scoring test: {len(missing)} test sessions have no evaluator output yet ({missing}). Test can only be "
-              "scored once, so run `python -m research.daic_woz.extract --split test` first.")
+              "scored once, so run `python -m research.daic_woz.extract --split test` first, or pass --skip-missing "
+              "to leave them out.")
         return 2
 
     lines = [f"# DAIC-WOZ screening results ({dt.datetime.now():%Y-%m-%d %H:%M})", "",
@@ -233,7 +239,11 @@ def main(argv=None) -> int:
         model = _model(best["C"], best["miss_weight"]).fit(X_dev, y_dev)
         model_flags = model.predict_proba(X_test)[:, 1] >= best["threshold"]
         app_flags = np.array([baseline_flag(feats[s]) for s in test_ids], bool)
-        lines += [f"## Test ({len(test_ids)} sessions, scored once)", ""] + TABLE_HEAD
+        lines += [f"## Test ({len(test_ids)} sessions, scored once)", ""]
+        if excluded:
+            lines += [f"**Left out {len(excluded)} test sessions the evaluator skipped (no LLM answer in time): "
+                      + ", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in excluded) + ".**", ""]
+        lines += TABLE_HEAD
         lines += describe("Today's app (baseline)", confusion(y_test, app_flags))
         lines += describe(f"Screening model ({best_name})", confusion(y_test, model_flags))
         lines += describe("Today's app OR screening model", confusion(y_test, app_flags | model_flags))
