@@ -18,7 +18,7 @@ data/daic-woz/
   derived/     written by the scripts
 ```
 
-The `CLNF_*` face files are not used and can be deleted (about 80 GB). Set `DAIC_WOZ_ROOT` to use a folder elsewhere.
+The `CLNF_*` face files are not used. `python research/daic_woz/clean_raw.py` lists them and `--delete` removes them (about 80 GB). Set `DAIC_WOZ_ROOT` to use a folder elsewhere.
 
 ## 2. Run today's app on every session
 
