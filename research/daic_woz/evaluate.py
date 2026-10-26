@@ -170,43 +170,55 @@ def main(argv=None) -> int:
         return 1
     feats = {s: session_features(r) for s, r in records.items() if s in labels}
     modes = {r["evaluator"]["mode"] for r in records.values() if r.get("evaluator")}
-    without_evaluator = sorted(s for s, r in records.items() if s in labels and not r.get("evaluator"))
-    # Evaluator features only mean something if every session has them; a missing one would read as "no flags"
-    has_evaluator = bool(modes) and not without_evaluator
-    if not has_evaluator:
-        feats = {s: {k: v for k, v in f.items() if not k.startswith("ev_")} for s, f in feats.items()}
-        if args.final:
-            print(f"Not scoring test: {len(without_evaluator)} sessions have no evaluator output yet. Test can only be "
-                  "scored once, so finish `python -m research.daic_woz.extract` first.")
-            return 2
-    sets = {k: v for k, v in FEATURE_SETS.items() if has_evaluator or k == "voice"}
+    with_evaluator = {s for s, r in records.items() if s in labels and r.get("evaluator")}
 
     dev_ids = sorted(s for s in feats if labels[s].split in ("train", "dev"))
     test_ids = sorted(s for s in feats if labels[s].split == "test")
     y_dev = np.array([labels[s].depressed for s in dev_ids], int)
+    # Evaluator features only mean something if every session has them; a missing one would read as "no flags".
+    # The baseline needs the evaluator only on the sessions it is reported for.
+    all_evaluated = bool(feats) and set(feats) <= with_evaluator
+    test_evaluated = bool(test_ids) and set(test_ids) <= with_evaluator
+    sets = {k: v for k, v in FEATURE_SETS.items() if all_evaluated or k == "voice"}
+    dev_evaluated = [s for s in dev_ids if s in with_evaluator]
+
+    if args.final and not test_evaluated:
+        missing = sorted(set(test_ids) - with_evaluator)
+        print(f"Not scoring test: {len(missing)} test sessions have no evaluator output yet ({missing}). Test can only be "
+              "scored once, so run `python -m research.daic_woz.extract --split test` first.")
+        return 2
 
     lines = [f"# DAIC-WOZ screening results ({dt.datetime.now():%Y-%m-%d %H:%M})", "",
-             f"Sessions: {len(dev_ids)} train+dev ({int(y_dev.sum())} depressed), {len(test_ids)} test available.",
+             f"Sessions: {len(dev_ids)} train+dev ({int(y_dev.sum())} depressed), {len(test_ids)} test available. "
+             f"Evaluator output for {len(with_evaluator)} of them.",
              f"Depressed = PHQ-8 score >= 10. Evaluator mode: {', '.join(sorted(modes)) or 'not run'}."
              + (" **Mixed modes: Ollama was unreachable for some sessions; re-run those with --force.**" if len(modes) > 1 else ""),
              f"Target recall for the screening model: {args.target_recall:.0%}.",
-             (f"**{len(without_evaluator)} sessions have no evaluator output yet, so only voice features are used "
-              "and the baseline counts prosody flags alone.**" if without_evaluator and modes else ""), "",
+             "\"Today's app OR screening model\" flags a person if either one does (fixed in advance, not tuned).", "",
              "## Train + dev (cross-validated, never tuned on test)", ""] + TABLE_HEAD
-    lines += describe("Today's app (baseline)", confusion(y_dev, [baseline_flag(feats[s]) for s in dev_ids]))
 
     chosen = {}
     for name, cols in sets.items():
         X = np.array([[feats[s].get(c, 0.0) for c in cols] for s in dev_ids])
         chosen[name] = select_model(X, y_dev, args.target_recall, args.repeats, args.seed)
-        lines += describe(f"Screening model, {name} features (out-of-fold)", chosen[name]["cm"])
     best_name = max(chosen, key=lambda k: chosen[k]["specificity"])
     best = chosen[best_name]
+    oof = dict(zip(dev_ids, best["scores"]))
+
+    if dev_evaluated:
+        y_sub = [labels[s].depressed for s in dev_evaluated]
+        suffix = "" if len(dev_evaluated) == len(dev_ids) else f", {len(dev_evaluated)} sessions with evaluator output"
+        lines += describe(f"Today's app (baseline{suffix})", confusion(y_sub, [baseline_flag(feats[s]) for s in dev_evaluated]))
+        lines += describe(f"Today's app OR screening model{suffix}",
+                          confusion(y_sub, [baseline_flag(feats[s]) or oof[s] >= best["threshold"] for s in dev_evaluated]))
+    for name in sets:
+        lines += describe(f"Screening model, {name} features (out-of-fold)", chosen[name]["cm"])
     lines += ["", f"Chosen for test: **{best_name}** (C={best['C']}, miss weight={best['miss_weight']}, "
                   f"threshold={best['threshold']:.3f}), picked on train + dev only.", ""]
 
-    missed = [s for s, sc in zip(dev_ids, best["scores"]) if labels[s].depressed and sc < best["threshold"]]
-    lines += ["Missed on train + dev: " + (", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in missed) or "none"), ""]
+    missed = [s for s in dev_ids if labels[s].depressed and oof[s] < best["threshold"]]
+    lines += ["Screening model missed on train + dev: "
+              + (", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in missed) or "none"), ""]
 
     if args.final:
         lock = os.path.join(args.root, "derived", "reports", "test_lock.json")
@@ -219,12 +231,17 @@ def main(argv=None) -> int:
         X_test = np.array([[feats[s].get(c, 0.0) for c in cols] for s in test_ids])
         y_test = np.array([labels[s].depressed for s in test_ids], int)
         model = _model(best["C"], best["miss_weight"]).fit(X_dev, y_dev)
-        test_scores = model.predict_proba(X_test)[:, 1]
-        lines += ["## Test (47 sessions, scored once)", ""] + TABLE_HEAD
-        lines += describe("Today's app (baseline)", confusion(y_test, [baseline_flag(feats[s]) for s in test_ids]))
-        lines += describe(f"Screening model ({best_name})", confusion(y_test, test_scores >= best["threshold"]))
-        test_missed = [s for s, sc in zip(test_ids, test_scores) if labels[s].depressed and sc < best["threshold"]]
-        lines += ["", "Missed on test: " + (", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in test_missed) or "none"), ""]
+        model_flags = model.predict_proba(X_test)[:, 1] >= best["threshold"]
+        app_flags = np.array([baseline_flag(feats[s]) for s in test_ids], bool)
+        lines += [f"## Test ({len(test_ids)} sessions, scored once)", ""] + TABLE_HEAD
+        lines += describe("Today's app (baseline)", confusion(y_test, app_flags))
+        lines += describe(f"Screening model ({best_name})", confusion(y_test, model_flags))
+        lines += describe("Today's app OR screening model", confusion(y_test, app_flags | model_flags))
+        lines += [""]
+        for name, flags in (("Today's app", app_flags), ("Screening model", model_flags), ("Either", app_flags | model_flags)):
+            test_missed = [s for s, f in zip(test_ids, flags) if labels[s].depressed and not f]
+            lines += [f"{name} missed on test: " + (", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in test_missed) or "none")]
+        lines += [""]
         os.makedirs(os.path.dirname(lock), exist_ok=True)
         with open(lock, "w") as fh:
             json.dump({"scored_at": dt.datetime.now().isoformat(), "model": best_name, "C": best["C"],

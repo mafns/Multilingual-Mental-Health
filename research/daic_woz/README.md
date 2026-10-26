@@ -33,6 +33,16 @@ Each session is cached in `data/daic-woz/derived/sessions/<id>.json`, so the run
 
 If Ollama stops mid-run the app falls back to keyword rules for those sessions; the report says when evaluator modes are mixed, and `--force --sessions ...` redoes them.
 
+### Short on time
+
+The evaluator takes minutes per session on a laptop. The test report only needs it on the 47 test sessions; the screening model can be trained on voice features alone:
+
+```
+python -m research.daic_woz.extract --evaluator none --workers 4   # voice for all 189, 4 at a time
+python -m research.daic_woz.extract --split test                   # evaluator for test only
+python -m research.daic_woz.evaluate --final
+```
+
 ## 3. Score it
 
 ```
@@ -43,6 +53,7 @@ python -m research.daic_woz.evaluate --final  # adds the 47 test sessions, once
 Reports go to `data/daic-woz/derived/reports/`. They compare:
 
 - **Today's app**: flagged if the evaluator raised any moderate or severe symptom, or any safety flag, or prosody flagged flat affect or slowing.
+- **Today's app OR screening model**: flags a person if either does. Fixed in advance as the recall-first combination, not tuned.
 - **Screening model**: logistic regression on prosody, transcript timing and evaluator flag counts, with misses weighted up to 5x a false alarm. Settings, feature set and threshold (default: at least 90% recall) are chosen by repeated 5-fold cross-validation on train + dev only, then the model is refit on train + dev and applied to test.
 
 `--final` writes `test_lock.json` and refuses to score test again, because tuning after looking at test results makes them optimistic.

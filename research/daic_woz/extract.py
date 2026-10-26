@@ -10,9 +10,10 @@ the slow part (minutes per session on a laptop), so a voice-only pass can go fir
 run fills in just the evaluator for those sessions.
 
     python -m research.daic_woz.extract                    # all sessions, LLM evaluator via Ollama
-    python -m research.daic_woz.extract --evaluator none   # voice only, fast
+    python -m research.daic_woz.extract --evaluator none --workers 4   # voice only, 4 sessions at once
     python -m research.daic_woz.extract --evaluator rules  # keyword fallback only, no Ollama needed
     python -m research.daic_woz.extract --sessions 300 301
+    python -m research.daic_woz.extract --split test       # only the 47 test sessions
 """
 import argparse
 import json
@@ -21,6 +22,7 @@ import os
 import sys
 import tempfile
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 import soundfile as sf
@@ -102,15 +104,53 @@ def run_evaluator(session: int, turns, mode: str, keep_direct: bool) -> dict:
     }
 
 
+def _init_worker():
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    os.chdir(REPO_ROOT)
+
+
+def process_session(job) -> bool:
+    """Caches one session. Returns False when its audio or transcript is missing."""
+    n, total, session, args = job
+    out_path = os.path.join(args.root, "derived", "sessions", f"{session}.json")
+    cached = None
+    if os.path.exists(out_path) and not args.force:
+        with open(out_path) as fh:
+            cached = json.load(fh)
+        # A session cached by a voice-only run (--evaluator none) only needs the evaluator added
+        if cached.get("evaluator") is not None or args.evaluator == "none":
+            return True
+    transcript, audio = session_file(session, "TRANSCRIPT", args.root), session_file(session, "AUDIO", args.root)
+    if not transcript or not audio:
+        return False
+    started = time.time()
+    turns = build_turns(load_transcript(transcript), session)
+    record = cached or {
+        "session": session,
+        "transcript_features": transcript_pauses(turns),
+        "prosody": run_prosody(audio, turns),
+        "evaluator": None,
+    }
+    if args.evaluator != "none":
+        record["evaluator"] = run_evaluator(session, turns, args.evaluator, args.keep_direct)
+    with open(out_path, "w") as fh:
+        json.dump(record, fh, indent=1, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
+    log.info("[%d/%d] session %d done in %.0f s", n, total, session, time.time() - started)
+    return True
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", default=DATA_ROOT, help="DAIC-WOZ folder (default: %(default)s)")
     parser.add_argument("--sessions", nargs="*", type=int, help="Only these session ids")
+    parser.add_argument("--split", nargs="*", choices=["train", "dev", "test"], help="Only sessions in these splits")
     parser.add_argument("--evaluator", choices=["llm", "rules", "none"], default="llm",
                         help="llm = the app's normal path (needs Ollama); rules = keyword fallback; none = skip")
     parser.add_argument("--keep-direct", action="store_true",
                         help="Keep answers to Ellie's direct depression questions (flatters the evaluator)")
     parser.add_argument("--force", action="store_true", help="Recompute sessions already cached")
+    parser.add_argument("--workers", type=int, default=1,
+                        help="Sessions processed at once; use your CPU core count for a voice-only (--evaluator none) run")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -118,36 +158,18 @@ def main(argv=None) -> int:
     os.chdir(REPO_ROOT)
 
     labels = load_labels(args.root)
-    sessions = args.sessions or sorted(labels)
+    sessions = args.sessions or sorted(s for s, l in labels.items() if not args.split or l.split in args.split)
     out_dir = os.path.join(args.root, "derived", "sessions")
     os.makedirs(out_dir, exist_ok=True)
 
-    missing = []
-    for n, session in enumerate(sessions, 1):
-        out_path = os.path.join(out_dir, f"{session}.json")
-        cached = None
-        if os.path.exists(out_path) and not args.force:
-            with open(out_path) as fh:
-                cached = json.load(fh)
-            # A session cached by a voice-only run (--evaluator none) only needs the evaluator added
-            if cached.get("evaluator") is not None or args.evaluator == "none":
-                continue
-        transcript, audio = session_file(session, "TRANSCRIPT", args.root), session_file(session, "AUDIO", args.root)
-        if not transcript or not audio:
-            missing.append(session)
-            continue
-        log.info("[%d/%d] session %d", n, len(sessions), session)
-        turns = build_turns(load_transcript(transcript), session)
-        record = cached or {
-            "session": session,
-            "transcript_features": transcript_pauses(turns),
-            "prosody": run_prosody(audio, turns),
-            "evaluator": None,
-        }
-        if args.evaluator != "none":
-            record["evaluator"] = run_evaluator(session, turns, args.evaluator, args.keep_direct)
-        with open(out_path, "w") as fh:
-            json.dump(record, fh, indent=1, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
+    todo = [(n, len(sessions), s, args) for n, s in enumerate(sessions, 1)]
+    if args.workers > 1:
+        # Separate processes, so the CPU-heavy pitch tracking uses every core
+        with ProcessPoolExecutor(max_workers=args.workers, initializer=_init_worker) as pool:
+            results = list(pool.map(process_session, todo))
+    else:
+        results = [process_session(job) for job in todo]
+    missing = [s for s, found in zip(sessions, results) if not found]
 
     if missing:
         log.warning("No audio or transcript found for %d sessions: %s", len(missing), missing)
