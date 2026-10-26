@@ -1,0 +1,11 @@
+# A lighter qwen2.5:3b for long evaluation runs on a laptop GPU.
+#   ollama create qwen-gentle -f research/daic_woz/Modelfile.gentle
+#   $env:EVALUATOR_MODELS="qwen-gentle"
+FROM qwen2.5:3b
+# Layers kept on the GPU (the model has 36); the rest run on the CPU. Lower = cooler and slower.
+PARAMETER num_gpu 20
+# Context big enough for a full interview plus the retrieved guidelines
+PARAMETER num_ctx 8192
+# Stops a runaway answer; the evaluator's JSON is far shorter than this
+PARAMETER num_predict 2048
+PARAMETER temperature 0

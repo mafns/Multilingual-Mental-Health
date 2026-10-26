@@ -163,6 +163,9 @@ def process_session(job) -> str:
             status = "skipped"
     with open(out_path, "w") as fh:
         json.dump(record, fh, indent=1, default=lambda o: o.item() if isinstance(o, np.generic) else str(o))
+    if args.evaluator == "llm" and args.cooldown > 0:
+        # Lets the GPU cool between sessions; long unbroken runs can overheat a laptop
+        time.sleep(args.cooldown)
     if status == "skipped":
         log.warning("[%d/%d] session %d skipped: no LLM answer within the time limit", n, total, session)
     else:
@@ -183,6 +186,8 @@ def main(argv=None) -> int:
     parser.add_argument("--llm-timeout", type=float, default=300,
                         help="Seconds before giving up on the LLM for one session and skipping it until the next "
                              "run (0 = the app's own limits, 10 minutes x 3 tries). Default: %(default)s")
+    parser.add_argument("--cooldown", type=float, default=0,
+                        help="Seconds to pause after each LLM session so the GPU can cool down")
     parser.add_argument("--workers", type=int, default=1,
                         help="Sessions processed at once; use your CPU core count for a voice-only (--evaluator none) run")
     args = parser.parse_args(argv)
