@@ -41,10 +41,18 @@ class _FallbackDetector(logging.Handler):
     def __init__(self):
         super().__init__(logging.WARNING)
         self.fell_back = False
+        self.reason = ""
 
     def emit(self, record):
         if "rule-based" in record.getMessage():
             self.fell_back = True
+        elif record.exc_info and record.exc_info[1] is not None:
+            exc = record.exc_info[1]
+            self.reason = type(exc).__name__
+            if self.reason == "IncompleteOutputException":
+                self.reason += " (the answer hit the model's length limit, num_predict)"
+            elif "Timeout" in self.reason:
+                self.reason += " (no answer within --llm-timeout)"
 
 
 def run_prosody(audio_path: str, turns) -> dict:
@@ -114,6 +122,7 @@ def run_evaluator(session: int, turns, mode: str, keep_direct: bool, llm_timeout
         evaluator.log.removeHandler(detector)
 
     if mode == "llm" and detector.fell_back:
+        log.warning("Session %d: LLM failed with %s", session, detector.reason or "an unknown error")
         return None
     return {
         "mode": "rules" if detector.fell_back else "llm",
@@ -167,7 +176,7 @@ def process_session(job) -> str:
         # Lets the GPU cool between sessions; long unbroken runs can overheat a laptop
         time.sleep(args.cooldown)
     if status == "skipped":
-        log.warning("[%d/%d] session %d skipped: no LLM answer within the time limit", n, total, session)
+        log.warning("[%d/%d] session %d skipped: the LLM gave no usable answer (reason above)", n, total, session)
     else:
         log.info("[%d/%d] session %d done in %.0f s", n, total, session, time.time() - started)
     return status
@@ -214,8 +223,8 @@ def main(argv=None) -> int:
     if missing:
         log.warning("No audio or transcript found for %d sessions: %s", len(missing), missing)
     if skipped:
-        log.warning("Skipped %d sessions where the LLM didn't answer in time: %s. Running the same command again "
-                    "retries only those; add --llm-timeout 900 to give them longer.", len(skipped), skipped)
+        log.warning("Skipped %d sessions where the LLM gave no usable answer: %s. Running the same command again "
+                    "retries only those; add --llm-timeout 900 if the reason was a timeout.", len(skipped), skipped)
     log.info("Done. Cached sessions are in %s", out_dir)
     return 0
 
