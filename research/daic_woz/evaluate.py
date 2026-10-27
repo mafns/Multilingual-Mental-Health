@@ -13,6 +13,10 @@ Two things are measured:
    threshold are chosen by repeated cross-validation on train + dev, then the model is refit on
    train + dev and applied to test.
 
+Each row also gets a net gain per 100 people (decision-curve "net benefit"): people caught minus false
+alarms divided by --harm-ratio, the number of false alarms one missed depressed person is judged to be worth.
+It puts safety (catching people) and utility (not flagging well people) on one scale.
+
 Test is opened once: --final writes a lock file and refuses to run again without --rerun-test,
 because tuning after seeing test results makes them meaningless.
 """
@@ -57,6 +61,12 @@ def confusion(y: Sequence[int], pred: Sequence[int]) -> Dict[str, int]:
     y, pred = np.asarray(y, bool), np.asarray(pred, bool)
     return {"tp": int((y & pred).sum()), "fn": int((y & ~pred).sum()),
             "fp": int((~y & pred).sum()), "tn": int((~y & ~pred).sum())}
+
+
+def net_gain(cm: Dict[str, int], harm_ratio: float) -> float:
+    """Net benefit per 100 people when one miss costs as much as harm_ratio false alarms."""
+    n = sum(cm.values())
+    return 100 * (cm["tp"] - cm["fp"] / harm_ratio) / n if n else 0.0
 
 
 def threshold_for_recall(y: Sequence[int], scores: Sequence[float], target: float) -> float:
@@ -143,15 +153,29 @@ def select_model(X, y, target, repeats, seed) -> dict:
 
 # ---------- report ----------
 
-def describe(name: str, cm: Dict[str, int]) -> List[str]:
+def describe(name: str, cm: Dict[str, int], harm_ratio: float) -> List[str]:
     pos, neg = cm["tp"] + cm["fn"], cm["tn"] + cm["fp"]
     rlo, rhi = wilson(cm["tp"], pos)
     slo, shi = wilson(cm["tn"], neg)
     return [f"| {name} | {cm['tp']}/{pos} = {cm['tp'] / pos:.0%} ({rlo:.0%} to {rhi:.0%}) | {cm['fn']} | "
-            f"{cm['tn']}/{neg} = {cm['tn'] / neg:.0%} ({slo:.0%} to {shi:.0%}) | {cm['fp']} |"]
+            f"{cm['tn']}/{neg} = {cm['tn'] / neg:.0%} ({slo:.0%} to {shi:.0%}) | {cm['fp']} | {net_gain(cm, harm_ratio):.1f} |"]
 
 
-TABLE_HEAD = ["| Model | Recall (95% range) | Missed | Specificity (95% range) | False alarms |", "|---|---|---|---|---|"]
+TABLE_HEAD = ["| Model | Recall (95% range) | Missed | Specificity (95% range) | False alarms | Net gain per 100 |",
+              "|---|---|---|---|---|---|"]
+GAIN_RATIOS = [2, 3, 5, 10, 20]
+
+
+def gain_curve(rows: Dict[str, Dict[str, int]]) -> List[str]:
+    """Net gain per 100 at several harm ratios, with flag-nobody (always 0) and flag-everyone for reference."""
+    any_cm = next(iter(rows.values()))
+    pos, n = any_cm["tp"] + any_cm["fn"], sum(any_cm.values())
+    rows = dict(rows, **{"Flag everyone": {"tp": pos, "fn": 0, "fp": n - pos, "tn": 0}})
+    out = ["| Model | " + " | ".join(f"1 miss = {r} false alarms" for r in GAIN_RATIOS) + " |",
+           "|---|" + "---|" * len(GAIN_RATIOS)]
+    for name, cm in rows.items():
+        out.append(f"| {name} | " + " | ".join(f"{net_gain(cm, r):.1f}" for r in GAIN_RATIOS) + " |")
+    return out + ["", "Flagging nobody scores 0. A model is only useful at a given ratio if it beats both 0 and flag-everyone."]
 
 
 def main(argv=None) -> int:
@@ -162,6 +186,8 @@ def main(argv=None) -> int:
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--final", action="store_true", help="Score the test sessions (once)")
     parser.add_argument("--rerun-test", action="store_true", help="Override the one-time test lock")
+    parser.add_argument("--harm-ratio", type=float, default=5.0,
+                        help="How many false alarms one missed depressed person is worth, for the net gain column")
     parser.add_argument("--skip-missing", action="store_true",
                         help="With --final, leave out test sessions the evaluator skipped (they are listed in the report)")
     args = parser.parse_args(argv)
@@ -203,6 +229,8 @@ def main(argv=None) -> int:
                 + ". Where the LLM gave no usable answer the app falls back to its keyword rules, as it would for a patient."
                 if len(modes) > 1 else ""),
              f"Target recall for the screening model: {args.target_recall:.0%}.",
+             f"Net gain per 100 counts each miss as {args.harm_ratio:g} false alarms: caught minus false alarms / "
+             f"{args.harm_ratio:g}, per 100 people. Higher is better; flagging nobody scores 0.",
              "\"Today's app OR screening model\" flags a person if either one does (fixed in advance, not tuned).", "",
              "## Train + dev (cross-validated, never tuned on test)", ""] + TABLE_HEAD
 
@@ -217,11 +245,13 @@ def main(argv=None) -> int:
     if dev_evaluated:
         y_sub = [labels[s].depressed for s in dev_evaluated]
         suffix = "" if len(dev_evaluated) == len(dev_ids) else f", {len(dev_evaluated)} sessions with evaluator output"
-        lines += describe(f"Today's app (baseline{suffix})", confusion(y_sub, [baseline_flag(feats[s]) for s in dev_evaluated]))
+        lines += describe(f"Today's app (baseline{suffix})",
+                          confusion(y_sub, [baseline_flag(feats[s]) for s in dev_evaluated]), args.harm_ratio)
         lines += describe(f"Today's app OR screening model{suffix}",
-                          confusion(y_sub, [baseline_flag(feats[s]) or oof[s] >= best["threshold"] for s in dev_evaluated]))
+                          confusion(y_sub, [baseline_flag(feats[s]) or oof[s] >= best["threshold"] for s in dev_evaluated]),
+                          args.harm_ratio)
     for name in sets:
-        lines += describe(f"Screening model, {name} features (out-of-fold)", chosen[name]["cm"])
+        lines += describe(f"Screening model, {name} features (out-of-fold)", chosen[name]["cm"], args.harm_ratio)
     lines += ["", f"Chosen for test: **{best_name}** (C={best['C']}, miss weight={best['miss_weight']}, "
                   f"threshold={best['threshold']:.3f}), picked on train + dev only.", ""]
 
@@ -246,11 +276,13 @@ def main(argv=None) -> int:
         if excluded:
             lines += [f"**Left out {len(excluded)} test sessions the evaluator skipped (no LLM answer in time): "
                       + ", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in excluded) + ".**", ""]
+        test_rows = {"Today's app": confusion(y_test, app_flags),
+                     f"Screening model ({best_name})": confusion(y_test, model_flags),
+                     "Today's app OR screening model": confusion(y_test, app_flags | model_flags)}
         lines += TABLE_HEAD
-        lines += describe("Today's app (baseline)", confusion(y_test, app_flags))
-        lines += describe(f"Screening model ({best_name})", confusion(y_test, model_flags))
-        lines += describe("Today's app OR screening model", confusion(y_test, app_flags | model_flags))
-        lines += [""]
+        for name, cm in test_rows.items():
+            lines += describe(name, cm, args.harm_ratio)
+        lines += ["", "### Net gain per 100 at other harm ratios (test)", ""] + gain_curve(test_rows) + [""]
         for name, flags in (("Today's app", app_flags), ("Screening model", model_flags), ("Either", app_flags | model_flags)):
             test_missed = [s for s, f in zip(test_ids, flags) if labels[s].depressed and not f]
             lines += [f"{name} missed on test: " + (", ".join(f"{s} (PHQ {labels[s].phq8_score})" for s in test_missed) or "none")]

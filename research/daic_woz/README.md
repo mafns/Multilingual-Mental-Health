@@ -56,6 +56,8 @@ Reports go to `data/daic-woz/derived/reports/`. They compare:
 - **Today's app OR screening model**: flags a person if either does. Fixed in advance as the recall-first combination, not tuned.
 - **Screening model**: logistic regression on prosody, transcript timing and evaluator flag counts, with misses weighted up to 5x a false alarm. Settings, feature set and threshold (default: at least 90% recall) are chosen by repeated 5-fold cross-validation on train + dev only, then the model is refit on train + dev and applied to test.
 
+Every row also has a **net gain per 100 people**, which puts safety (catching depressed people) and utility (not flagging well people) on one scale: people caught minus false alarms divided by `--harm-ratio`, per 100 people. `--harm-ratio` (default 5) is how many false alarms one missed depressed person is judged to be worth; agree it with a clinician rather than tuning it. Flagging nobody scores 0. The test section also shows net gain at ratios 2 to 20 next to "flag everyone", since a model is only worth using at a ratio where it beats both. To add these columns to a test run you already did, rerun with `--final --rerun-test`: nothing is re-tuned, so the numbers are unchanged.
+
 `--final` writes `test_lock.json` and refuses to score test again, because tuning after looking at test results makes them optimistic.
 
 ## What the numbers do and don't show

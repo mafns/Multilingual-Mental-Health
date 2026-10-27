@@ -1,5 +1,6 @@
 from research.daic_woz.data import Line, build_turns, clean_text, transcript_pauses
-from research.daic_woz.evaluate import baseline_flag, confusion, session_features, threshold_for_recall, wilson
+from research.daic_woz.evaluate import (baseline_flag, confusion, gain_curve, net_gain, session_features,
+                                       threshold_for_recall, wilson)
 
 
 def lines(*rows):
@@ -65,3 +66,11 @@ def test_baseline_ignores_protective_and_mild_flags():
 
     record["evaluator"]["flags"][1]["symptom_severity"] = "moderate"
     assert baseline_flag(session_features(record)) == 1
+
+
+def test_net_gain_matches_hand_count_and_beats_flag_nobody_only_when_useful():
+    app = {"tp": 10, "fn": 3, "fp": 19, "tn": 13}
+    assert round(net_gain(app, 5), 1) == round(100 * (10 - 19 / 5) / 45, 1)
+    assert net_gain({"tp": 0, "fn": 13, "fp": 0, "tn": 32}, 5) == 0
+    curve = gain_curve({"App": app})
+    assert any(row.startswith("| Flag everyone |") for row in curve)
