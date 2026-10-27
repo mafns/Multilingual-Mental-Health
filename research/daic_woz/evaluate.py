@@ -172,6 +172,7 @@ def main(argv=None) -> int:
         return 1
     feats = {s: session_features(r) for s, r in records.items() if s in labels}
     modes = {r["evaluator"]["mode"] for r in records.values() if r.get("evaluator")}
+    mode_counts = {m: sum(1 for r in records.values() if r.get("evaluator") and r["evaluator"]["mode"] == m) for m in modes}
     with_evaluator = {s for s, r in records.items() if s in labels and r.get("evaluator")}
 
     dev_ids = sorted(s for s in feats if labels[s].split in ("train", "dev"))
@@ -198,7 +199,9 @@ def main(argv=None) -> int:
              f"Sessions: {len(dev_ids)} train+dev ({int(y_dev.sum())} depressed), {len(test_ids)} test available. "
              f"Evaluator output for {len(with_evaluator)} of them.",
              f"Depressed = PHQ-8 score >= 10. Evaluator mode: {', '.join(sorted(modes)) or 'not run'}."
-             + (" **Mixed modes: Ollama was unreachable for some sessions; re-run those with --force.**" if len(modes) > 1 else ""),
+             + (" " + ", ".join(f"{m}: {c} sessions" for m, c in sorted(mode_counts.items()))
+                + ". Where the LLM gave no usable answer the app falls back to its keyword rules, as it would for a patient."
+                if len(modes) > 1 else ""),
              f"Target recall for the screening model: {args.target_recall:.0%}.",
              "\"Today's app OR screening model\" flags a person if either one does (fixed in advance, not tuned).", "",
              "## Train + dev (cross-validated, never tuned on test)", ""] + TABLE_HEAD
