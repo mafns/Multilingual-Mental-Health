@@ -12,6 +12,7 @@ assets/voices/*.json
 # Storage, Sessions & Logs
 storage/
 *.jsonl
+*.jsonl.imported-*
 /tmp/tts_cache/
 
 # Audio Formats
