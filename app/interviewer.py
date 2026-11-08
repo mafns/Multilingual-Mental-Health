@@ -15,11 +15,14 @@ _http = httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(30.0, connect=2.
 
 LANGUAGE_NAMES = {"en": "English", "hi": "Hindi (Devanagari script)", "ar": "Arabic", "fil": "Filipino (Tagalog)"}
 
-# TABS Clinical Formulation Sequence
+# TABS Clinical Formulation Sequence. Sleep, energy and appetite each get asked about directly: on
+# DAIC-WOZ, depressed participants reported them more often than low mood (e.g. appetite 22 of 30,
+# low mood 15 of 30), so an intake that only follows the mood thread misses people.
 TABS_FLOW = {
     "q1_affect": "q2_trauma",
     "q2_trauma": "q3_behavior",
-    "q3_behavior": "q4_somatics",
+    "q3_behavior": "q3b_appetite",
+    "q3b_appetite": "q4_somatics",
     "q4_somatics": "complete"
 }
 
@@ -33,8 +36,12 @@ DOMAIN_CLINICAL_OBJECTIVES = {
         "clinical_goal": "Bridge from their mood to explore acute external pressures, sudden changes, or unresolved experiences."
     },
     "q3_behavior": {
-        "focus": "Coping Mechanisms & Functional Rhythms",
-        "clinical_goal": "Assess survival routines: sleep architecture disruptions, appetite shifts, and social withdrawal."
+        "focus": "Sleep & Energy",
+        "clinical_goal": "Ask directly about sleep (trouble falling or staying asleep, or sleeping much more than usual) and about daytime tiredness or low energy."
+    },
+    "q3b_appetite": {
+        "focus": "Appetite & Social Withdrawal",
+        "clinical_goal": "Ask directly about appetite or eating changes (eating much less or more, weight change) and about pulling away from people or activities."
     },
     "q4_somatics": {
         "focus": "Somatic Expressions & Physical Burden",
@@ -192,6 +199,12 @@ def _fallback_co_therapist_turn(current_state: str, language: str) -> Dict[str, 
             "fil": "Mas malinaw na sa akin kung ano ang nagpapabigat sa iyo. Kapag umaabot sa ganitong punto ang stress, kumusta ang araw-araw mo, lalo na ang tulog at lakas mo?",
         },
         "q3_behavior": {
+            "en": "Running on poor sleep and low energy wears a person down. How has your appetite been lately, are you eating much less or more than usual?",
+            "hi": "नींद पूरी न होना और थकान इंसान को बहुत थका देती है। हाल में आपकी भूख कैसी रही है, क्या आप पहले से बहुत कम या ज़्यादा खा रहे हैं?",
+            "ar": "قلة النوم وانخفاض الطاقة يرهقان الإنسان كثيراً. كيف كانت شهيتك مؤخراً، هل تأكل أقل أو أكثر بكثير من المعتاد؟",
+            "fil": "Nakakapagod talaga ang kulang sa tulog at lakas. Kumusta ang gana mo sa pagkain nitong mga nakaraang araw, mas kaunti o mas marami ka bang kumakain kaysa dati?",
+        },
+        "q3b_appetite": {
             "en": "Coping with that day after day takes a real toll. Are you feeling that stress in your body as well, like chest tightness, aches, or physical tension?",
             "hi": "रोज़ाना इस तनाव को झेलना आसान नहीं होता। क्या आप अपने शरीर में भी कोई तकलीफ़ महसूस कर रहे हैं, जैसे सीने में भारीपन या दर्द?",
             "ar": "التعامل مع هذا يوماً بعد يوم مرهق حقاً. هل تشعر بهذا الضغط في جسدك أيضاً، مثل ضيق في الصدر أو آلام أو توتر جسدي؟",

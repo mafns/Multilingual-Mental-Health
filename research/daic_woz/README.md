@@ -31,7 +31,7 @@ python -m research.daic_woz.extract
 
 Each session is cached in `data/daic-woz/derived/sessions/<id>.json`, so the run can be stopped and resumed. `--evaluator rules` uses the app's keyword fallback without Ollama; `--sessions 300 301` limits the run. Answers to Ellie's direct depression questions ("have you been diagnosed with depression", "do you feel down") are left out of the evaluator's input unless `--keep-direct` is passed, because the app's own interview doesn't ask that way.
 
-Each session gets `--llm-timeout` seconds with the LLM (default 300). A session that runs over, or finds Ollama down, is skipped: its voice results are saved and the next run retries only the evaluator. `evaluate --final --skip-missing` scores test without sessions that never finished, and lists them in the report.
+The app's evaluator splits a long interview into parts of about 6,000 characters (`EVALUATOR_MAX_DIALOGUE_CHARS`) and asks the LLM about each part separately, because one call over a whole interview often ran out of room on the 3B model. Each part gets `--llm-timeout` seconds (default 300). A session that runs over, or finds Ollama down, is skipped: its voice results are saved and the next run retries only the evaluator. `evaluate --final --skip-missing` scores test without sessions that never finished, and lists them in the report.
 
 ### Short on time
 
@@ -42,6 +42,17 @@ python -m research.daic_woz.extract --evaluator none --workers 4   # voice for a
 python -m research.daic_woz.extract --split test                   # evaluator for test only
 python -m research.daic_woz.evaluate --final
 ```
+
+### Combined voice + text model
+
+The evaluator and combined feature sets are only tried when every train, dev and test session has evaluator output, so run the evaluator on all 189 sessions, not just test. Sessions cached before the pause detector and evaluator fixes hold the old numbers, so rerun them with `--force`:
+
+```
+python -m research.daic_woz.extract --force --cooldown 5
+python -m research.daic_woz.evaluate --final --rerun-test
+```
+
+`--rerun-test` is needed because test was already scored once. These fixes were prompted by what the first test run showed, so report the new test numbers next to the first ones, not in place of them.
 
 ## 3. Score it
 

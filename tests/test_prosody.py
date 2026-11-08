@@ -73,3 +73,15 @@ def test_missing_audio_returns_fallback(tmp_path):
     r = analyze_audio_prosody(str(tmp_path / "missing.wav"))
     assert r["clinical_insights"] == ["Insufficient acoustic samples to compute prosody telemetry."]
     assert analyze_session_prosody([], [])["turns"] == []
+
+
+def test_pauses_are_found_on_a_noisy_mic(tmp_path):
+    # Room noise only ~10 dB below speech (as on DAIC-WOZ), far above the old "peak - 30 dB" cut-off
+    def hum(seconds):
+        return 0.04 * rng.standard_normal(int(SAMPLE_RATE * seconds))
+    y = np.concatenate([np.zeros(int(SAMPLE_RATE * 0.5)), voice(120, 1.5), np.zeros(SAMPLE_RATE), voice((110, 160, 120), 1.5), np.zeros(SAMPLE_RATE), voice(130, 1.5), np.zeros(int(SAMPLE_RATE * 0.5))])
+    y = y + hum(len(y) / SAMPLE_RATE)
+    r = analyze_audio_prosody(write(tmp_path, "noisy.wav", y), 10)
+
+    assert r["pause_count"] == 2
+    assert 1.5 < r["pause_duration_s"] < 2.5
