@@ -82,8 +82,14 @@ def pipeline(tmp_path_factory):
     sys.modules["edge_tts"] = types.SimpleNamespace(Communicate=FakeCommunicate)
     sys.modules["app.evaluator"] = types.SimpleNamespace(evaluate_intake_session=lambda **kw: None)
     sys.modules["app.prosody"] = types.SimpleNamespace(analyze_audio_prosody=lambda *a: {}, analyze_session_prosody=lambda *a: {})
-    for name in [m for m in sys.modules if m in ("app.main", "app.asr", "app.tts", "app.interviewer")]:
-        del sys.modules[name]
+    import app as app_pkg
+    saved_attrs = dict(vars(app_pkg))
+    for name in ("app.main", "app.asr", "app.tts", "app.interviewer"):
+        sys.modules.pop(name, None)
+        # `from app import tts` reads the package attribute before sys.modules, so drop it too,
+        # or a copy imported by an earlier test (with the real edge_tts) would be reused.
+        if hasattr(app_pkg, name.split(".", 1)[1]):
+            delattr(app_pkg, name.split(".", 1)[1])
 
     from fastapi.testclient import TestClient
     import app.main as main
@@ -107,6 +113,11 @@ def pipeline(tmp_path_factory):
     os.chdir(cwd)
     sys.modules.clear()
     sys.modules.update(saved_modules)
+    for attr in ("main", "asr", "tts", "interviewer"):
+        if attr in saved_attrs:
+            setattr(app_pkg, attr, saved_attrs[attr])
+        elif hasattr(app_pkg, attr):
+            delattr(app_pkg, attr)
 
 
 # Session tokens handed out on each session's first turn, as the patient's browser keeps them.
