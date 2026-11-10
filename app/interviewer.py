@@ -11,7 +11,10 @@ log = logging.getLogger("interviewer")
 OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 INTERVIEWER_MODEL = os.getenv("INTERVIEWER_MODEL", "qwen2.5:3b")
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
-_http = httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(30.0, connect=2.0))
+# On CPU a 3b model writes about 10 tokens a second, and Hindi and Arabic replies take two to three
+# times as many tokens as English, so 30 s was too short and every such turn fell back to a stock line.
+INTERVIEWER_TIMEOUT_S = float(os.getenv("INTERVIEWER_TIMEOUT_S", "90"))
+_http = httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(INTERVIEWER_TIMEOUT_S, connect=2.0))
 
 LANGUAGE_NAMES = {"en": "English", "hi": "Hindi (Devanagari script)", "ar": "Arabic", "fil": "Filipino (Tagalog)"}
 
@@ -46,10 +49,6 @@ class CoTherapistTurn(BaseModel):
     is_sufficient: bool = Field(
         ...,
         description="True if the patient shared any authentic thought, feeling, or symptom. False only if completely empty or hostile refusal."
-    )
-    clinical_reflection: str = Field(
-        ...,
-        description="1 short clause (under 12 words) reflecting the emotional core or bodily reality the patient shared, without robotic platitudes."
     )
     conversational_turn: str = Field(
         ...,
@@ -125,7 +124,9 @@ Instructions:
     next_state = TABS_FLOW[current_state] if should_advance else current_state
 
     if next_state == "complete":
-        return _generate_intake_closure(language, prefix_reflection=response.clinical_reflection)
+        # The closing is fixed text in the patient's language. The model's reply here would end on a
+        # question, which the patient is then never given a chance to answer.
+        return _generate_intake_closure(language)
 
     return {
         "assistant_reply": response.conversational_turn.strip(),
@@ -142,7 +143,7 @@ def _chat_structured(messages: List[dict], schema: type[BaseModel]) -> BaseModel
         "stream": False,
         "keep_alive": OLLAMA_KEEP_ALIVE,
         # Small context: the prompt is under 1k tokens, and a smaller KV cache loads and runs faster.
-        "options": {"temperature": 0.3, "num_predict": 256, "num_ctx": 2048},
+        "options": {"temperature": 0.3, "num_predict": 512, "num_ctx": 2048},
     })
     res.raise_for_status()
     return schema.model_validate_json(res.json()["message"]["content"])
@@ -157,7 +158,7 @@ def warm_up() -> None:
     except Exception as e:
         log.warning("Could not preload %s from Ollama (%s). The first turn will load it.", INTERVIEWER_MODEL, e)
 
-def _generate_intake_closure(language: str, prefix_reflection: str = "") -> Dict[str, Any]:
+def _generate_intake_closure(language: str) -> Dict[str, Any]:
     closings = {
         "en": "I appreciate you opening up about what you've been carrying. I have gathered everything we need for now, and our clinical team will review your intake carefully.",
         "hi": "आपने जो कुछ साझा किया है, उसके लिए धन्यवाद। मैंने आपकी सभी बातें नोट कर ली हैं और हमारी क्लिनिकल टीम इसका ध्यानपूर्वक मूल्यांकन करेगी।",
@@ -165,8 +166,6 @@ def _generate_intake_closure(language: str, prefix_reflection: str = "") -> Dict
         "fil": "Salamat sa pagbabahagi ng iyong pinagdadaanan. Naitala ko na ang lahat ng kinakailangan, at masusing susuriin ito ng aming clinical team."
     }
     msg = closings.get(language, closings["en"])
-    if prefix_reflection:
-        msg = f"{prefix_reflection}. {msg}"
 
     return {
         "assistant_reply": msg,

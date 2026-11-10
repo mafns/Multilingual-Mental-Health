@@ -62,7 +62,6 @@ def _ollama_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"done": True})
     content = json.dumps({
         "is_sufficient": True,
-        "clinical_reflection": "Exhaustion that never lifts",
         "conversational_turn": "That tiredness sounds relentless. What has been piling up around you lately?",
     })
     return httpx.Response(200, json={"message": {"role": "assistant", "content": content}})
@@ -213,6 +212,16 @@ def test_interviewer_passes_previous_question(pipeline):
     pipeline.interviewer.generate_next_intake_question(history, "q1_affect", "en")
     prompt = _ollama_handler.requests[-1]["messages"][1]["content"]
     assert "How has your sleep been?" in prompt
+
+
+def test_last_phase_closes_with_the_fixed_closing_only(pipeline):
+    # The model's reply ends on a question; the closing must not carry it, or the patient is asked
+    # something and the intake ends before they can answer.
+    history = [{"role": "user", "content": "My chest feels tight in the evenings."}]
+    turn = pipeline.interviewer.generate_next_intake_question(history, "q4_somatics", "ar")
+    assert turn["session_complete"] is True
+    assert "?" not in turn["assistant_reply"] and "؟" not in turn["assistant_reply"]
+    assert turn["assistant_reply"].startswith("أقدر")
 
 
 def test_fallback_from_last_phase_closes_the_intake(pipeline):

@@ -31,6 +31,9 @@ EDGE_VOICES = {
 }
 EDGE_RATE = "-8%"
 EDGE_PITCH = "-2Hz"
+# edge-tts (aiohttp) ignores the usual proxy variables, so pass the proxy through explicitly.
+# Without this, Edge-TTS fails on any network that only reaches the internet through a proxy.
+EDGE_PROXY = next((os.environ[v] for v in ("EDGE_TTS_PROXY", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy") if os.environ.get(v)), None)
 
 kokoro = None
 try:
@@ -156,7 +159,7 @@ async def _stream_kokoro(job: SpeechJob, text: str) -> None:
 
 async def _stream_edge(job: SpeechJob, text: str, language: str) -> None:
     voice = EDGE_VOICES.get(language, EDGE_VOICES["en"])
-    communicate = edge_tts.Communicate(text, voice, rate=EDGE_RATE, pitch=EDGE_PITCH)
+    communicate = edge_tts.Communicate(text, voice, rate=EDGE_RATE, pitch=EDGE_PITCH, proxy=EDGE_PROXY)
     out_path = os.path.join(CACHE_DIR, job.key + ".mp3")
     tmp_path = out_path + ".part"
     job.media_type = "audio/mpeg"
