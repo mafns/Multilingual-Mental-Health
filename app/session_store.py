@@ -2,8 +2,10 @@ import os
 import json
 import sqlite3
 import logging
-from datetime import datetime
-from typing import Dict, Any, Optional, MutableMapping, Iterator
+from datetime import datetime, timezone
+from typing import Dict, Any, List, Optional, MutableMapping, Iterator
+
+from app.data_crypto import encrypt_text, decrypt_text
 
 log = logging.getLogger("intake.session_store")
 
@@ -17,6 +19,26 @@ _COLUMN_KEYS = {
     "immediate_safety_risk", "cumulative_duration_s", "current_state",
     "state_retries", "recording_consent", "ai_consent", "created_at", "updated_at",
 }
+
+
+def utc_now_iso() -> str:
+    """Naive UTC ISO timestamp, matching rows written before timestamps were timezone-aware."""
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat()
+
+
+def _seal(value: Any) -> str:
+    """JSON-encodes and encrypts a value for a patient-data column."""
+    return encrypt_text(json.dumps(value, ensure_ascii=False))
+
+
+def _open(stored: Optional[str], default: Any) -> Any:
+    """Decrypts a patient-data column. Rows written before encryption hold plain JSON, which is
+    still read, and is encrypted the next time the row is written."""
+    if not stored:
+        return default
+    if stored[0] in "[{":
+        return json.loads(stored)
+    return json.loads(decrypt_text(stored))
 
 
 class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
@@ -67,17 +89,41 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
                 )
             if "extra" not in columns:
                 conn.execute("ALTER TABLE sessions ADD COLUMN extra TEXT NOT NULL DEFAULT '{}'")
+            # One evaluator summary per session: finalizing again replaces it instead of adding a copy.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS summaries (
+                    session_id TEXT PRIMARY KEY,
+                    summary TEXT NOT NULL,
+                    finalized_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                """
+            )
+            # Every review is kept, so later corrections leave an audit trail.
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS reviews (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_id TEXT NOT NULL,
+                    flag_id TEXT NOT NULL,
+                    record TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            conn.execute("CREATE INDEX IF NOT EXISTS reviews_by_session ON reviews(session_id)")
             conn.commit()
 
     def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
-        extra = json.loads(row["extra"] or "{}")
+        extra = _open(row["extra"], {})
         return {
             **extra,
             "session_id": row["session_id"],
             "language": row["language"],
             "region": row["region"],
-            "history": json.loads(row["history"]),
-            "turn_records": json.loads(row["turn_records"]),
+            "history": _open(row["history"], []),
+            "turn_records": _open(row["turn_records"], []),
             "immediate_safety_risk": bool(row["immediate_safety_risk"]),
             "cumulative_duration_s": float(row["cumulative_duration_s"]),
             "current_state": row["current_state"],
@@ -99,9 +145,9 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
             return self._row_to_dict(row)
 
     def __setitem__(self, session_id: str, value: Dict[str, Any]) -> None:
-        now = datetime.utcnow().isoformat()
-        history_json = json.dumps(value.get("history", []), ensure_ascii=False)
-        turn_records_json = json.dumps(value.get("turn_records", []), ensure_ascii=False)
+        now = utc_now_iso()
+        history_json = _seal(value.get("history", []))
+        turn_records_json = _seal(value.get("turn_records", []))
         language = value.get("language", "en")
         region = value.get("region", "US")
         immediate_safety_risk = 1 if value.get("immediate_safety_risk") else 0
@@ -110,9 +156,7 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
         state_retries = int(value.get("state_retries", 0))
         recording_consent = 1 if value.get("recording_consent", True) else 0
         ai_consent = 1 if value.get("ai_consent", True) else 0
-        extra_json = json.dumps(
-            {k: v for k, v in value.items() if k not in _COLUMN_KEYS}, ensure_ascii=False
-        )
+        extra_json = _seal({k: v for k, v in value.items() if k not in _COLUMN_KEYS})
 
         with self._get_connection() as conn:
             cursor = conn.execute(
@@ -184,3 +228,98 @@ class SQLiteSessionStore(MutableMapping[str, Dict[str, Any]]):
             return self[session_id]
         except KeyError:
             return default
+
+    # --- Evaluator summaries -------------------------------------------------------------
+
+    def save_summary(self, session_id: str, summary: Dict[str, Any]) -> None:
+        """Stores the session's summary, replacing any earlier one for the same session."""
+        now = utc_now_iso()
+        with self._get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO summaries (session_id, summary, finalized_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    summary = excluded.summary,
+                    updated_at = excluded.updated_at
+                """,
+                (session_id, _seal(summary), now, now),
+            )
+            conn.commit()
+
+    def get_summary(self, session_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM summaries WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        return self._summary_row(row) if row else None
+
+    def list_summaries(self) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute("SELECT * FROM summaries ORDER BY finalized_at").fetchall()
+        return [self._summary_row(r) for r in rows]
+
+    @staticmethod
+    def _summary_row(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            **_open(row["summary"], {}),
+            "finalized_at": row["finalized_at"],
+            "summary_updated_at": row["updated_at"],
+        }
+
+    # --- Clinician reviews ---------------------------------------------------------------
+
+    def add_review(self, session_id: str, flag_id: str, record: Dict[str, Any]) -> None:
+        with self._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO reviews (session_id, flag_id, record, created_at) VALUES (?, ?, ?, ?)",
+                (session_id, flag_id, _seal(record), record.get("timestamp") or utc_now_iso()),
+            )
+            conn.commit()
+
+    def list_reviews(self, session_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Reviews oldest first, for one session or all of them."""
+        query = "SELECT record FROM reviews"
+        params: tuple = ()
+        if session_id is not None:
+            query += " WHERE session_id = ?"
+            params = (session_id,)
+        with self._get_connection() as conn:
+            rows = conn.execute(query + " ORDER BY id", params).fetchall()
+        return [_open(r["record"], {}) for r in rows]
+
+    # --- Retention and deletion ----------------------------------------------------------
+
+    def delete_session_data(self, session_id: str) -> bool:
+        """Removes the session's state, summary and reviews. Returns True if anything existed."""
+        with self._get_connection() as conn:
+            removed = 0
+            for table in ("sessions", "summaries", "reviews"):
+                removed += conn.execute(
+                    f"DELETE FROM {table} WHERE session_id = ?", (session_id,)
+                ).rowcount
+            conn.commit()
+        return removed > 0
+
+    def session_ids_inactive_since(self, cutoff_iso: str) -> List[str]:
+        """Sessions whose last activity (a turn, a finalize or a review) is older than the cutoff."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT session_id, MAX(ts) AS last_activity FROM (
+                    SELECT session_id, updated_at AS ts FROM sessions
+                    UNION ALL SELECT session_id, updated_at FROM summaries
+                    UNION ALL SELECT session_id, created_at FROM reviews
+                ) GROUP BY session_id HAVING last_activity < ?
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+        return [r["session_id"] for r in rows]
+
+    def all_session_ids(self) -> List[str]:
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT session_id FROM sessions UNION SELECT session_id FROM summaries "
+                "UNION SELECT session_id FROM reviews"
+            ).fetchall()
+        return [r["session_id"] for r in rows]
