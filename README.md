@@ -121,6 +121,10 @@ for a local run.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CLINICIAN_TOKEN` | random, printed at startup | Shared bearer token for every clinician route. If unset, the backend generates one per run and prints it to the log. Set it explicitly for anything beyond local testing. |
+| `INTERVIEWER_TIMEOUT_S` | `90` | How long one interviewer turn may take before the stock fallback line is used. Lower it on a GPU. |
+| `EVALUATOR_NUM_CTX` | `8192` | Context window for the end-of-session evaluator. Hindi and Arabic sessions overflow Ollama's 4096 default. |
+| `EVALUATOR_TIMEOUT_S` | `900` | How long the evaluator may run. A CPU-only 7b run takes 4 to 7 minutes. |
+| `EDGE_TTS_PROXY` | `HTTPS_PROXY` | Proxy for Edge-TTS, which ignores the usual proxy variables on its own. |
 
 ```bash
 export CLINICIAN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
