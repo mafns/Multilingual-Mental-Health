@@ -46,6 +46,11 @@ export default function PatientIntake() {
   const audioChunksRef = useRef<Blob[]>([]);
   const activeAudioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  // Issued by the backend with the first turn; proves later turns and finalize come from this browser.
+  // Kept in memory only, so it is gone when the tab closes.
+  const sessionTokenRef = useRef<string>("");
+  const sessionHeaders = (): Record<string, string> =>
+    sessionTokenRef.current ? { "X-Session-Token": sessionTokenRef.current } : {};
 
   // One microphone stream for the whole session: asking for it again on every turn costs
   // a noticeable delay before recording actually starts, and can clip the first words.
@@ -122,6 +127,7 @@ export default function PatientIntake() {
   const startSession = async () => {
     const cleanId = `SES-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
     setSessionId(cleanId);
+    sessionTokenRef.current = "";
     setStarted(true);
 
     const initialPrompts: Record<string, string> = {
@@ -196,7 +202,7 @@ export default function PatientIntake() {
   const finalizeSession = (sid: string, onDone?: () => void) => {
     fetch(`${API_BASE}/api/intake/finalize`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...sessionHeaders() },
       body: JSON.stringify({ session_id: sid }),
     })
       .catch((err) => console.error("Session finalize failed:", err))
@@ -216,12 +222,14 @@ export default function PatientIntake() {
     try {
       const res = await fetch(`${API_BASE}/api/intake/turn`, {
         method: "POST",
+        headers: sessionHeaders(),
         body: formData,
       });
 
       if (!res.ok) throw new Error("Turn failed.");
 
       const data = await res.json();
+      if (data.session_token) sessionTokenRef.current = data.session_token;
       console.log("Turn response:", data);
       if (data.timings_ms) console.info("Turn timings (ms):", data.timings_ms);
 

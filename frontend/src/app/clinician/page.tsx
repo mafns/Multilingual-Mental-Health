@@ -73,6 +73,19 @@ interface IntakeSessionSummary {
   recording_consent?: boolean | null;
   ai_consent?: boolean | null;
   consent_version?: string | null;
+  finalized_at?: string | null;
+  reviews?: SavedReview[];
+}
+
+interface SavedReview {
+  session_id: string;
+  flag_id: string;
+  is_warranted: boolean;
+  revised_symptom_severity?: ClinicalFlag["symptom_severity"] | null;
+  revised_safety_risk?: ClinicalFlag["safety_risk"] | null;
+  clinician_notes: string;
+  reviewer_id?: string | null;
+  timestamp: string;
 }
 
 const TOKEN_STORAGE_KEY = "clinician_token";
@@ -84,7 +97,20 @@ interface ReviewDraft {
   clinician_notes: string;
   status: "idle" | "saving" | "saved" | "error";
   error?: string;
+  savedAt?: string;
 }
+
+// Timestamps from the backend are UTC without a zone suffix.
+const formatSavedAt = (iso: string) => new Date(iso.endsWith("Z") ? iso : `${iso}Z`).toLocaleString();
+
+const draftFromSaved = (r: SavedReview): ReviewDraft => ({
+  is_warranted: r.is_warranted,
+  revised_symptom_severity: r.revised_symptom_severity ?? "",
+  revised_safety_risk: r.revised_safety_risk ?? "",
+  clinician_notes: r.clinician_notes,
+  status: "saved",
+  savedAt: r.timestamp,
+});
 
 const WAVEFORM_BARS = 600;
 
@@ -174,6 +200,17 @@ export default function ClinicianDashboard() {
       setAuthError("");
       try { sessionStorage.setItem(TOKEN_STORAGE_KEY, t); } catch {}
       setSessions(data);
+      // Show each flag's latest saved review, without discarding a review the clinician is still editing.
+      setReviews((prev) => {
+        const next = { ...prev };
+        for (const s of data) {
+          for (const r of s.reviews ?? []) {
+            const key = `${s.session_id}::${r.flag_id}`;
+            if (!next[key] || next[key].status === "saved") next[key] = draftFromSaved(r);
+          }
+        }
+        return next;
+      });
       setSelectedSessionId((current) =>
         data.some((s) => s.session_id === current) ? current : data[0]?.session_id ?? ""
       );
@@ -302,10 +339,31 @@ export default function ClinicianDashboard() {
         return;
       }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      updateDraft(key, { status: "saved" });
+      const saved: SavedReview = await res.json();
+      updateDraft(key, { status: "saved", savedAt: saved.timestamp });
     } catch (e) {
       console.error("Failed to submit review:", e);
       updateDraft(key, { status: "error", error: "Review was not saved. Try again." });
+    }
+  };
+
+  const deleteSession = async (sid: string) => {
+    if (!window.confirm(`Permanently delete ${sid}? Its transcript, summary, reviews and recording will be erased. This cannot be undone.`)) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/clinician/sessions/${sid}`, {
+        method: "DELETE",
+        headers: authHeaders(token),
+      });
+      if (res.status === 401) {
+        signOut("Your clinician token is no longer valid. Sign in again.");
+        return;
+      }
+      if (!res.ok && res.status !== 404) throw new Error(`HTTP ${res.status}`);
+      setReviews((prev) => Object.fromEntries(Object.entries(prev).filter(([k]) => !k.startsWith(`${sid}::`))));
+      await fetchSessions(token);
+    } catch (e) {
+      console.error("Failed to delete session:", e);
+      window.alert("The session was not deleted. Try again.");
     }
   };
 
@@ -378,6 +436,14 @@ export default function ClinicianDashboard() {
             >
               Refresh
             </button>
+            {sessionData && (
+              <button
+                onClick={() => deleteSession(sessionData.session_id)}
+                className="text-xs text-rose-400 hover:text-rose-300 border border-rose-900 rounded-lg px-2.5 py-1.5"
+              >
+                Delete session
+              </button>
+            )}
             <button
               onClick={() => signOut()}
               className="text-xs text-slate-400 hover:text-slate-200 border border-slate-700 rounded-lg px-2.5 py-1.5"
@@ -725,7 +791,9 @@ export default function ClinicianDashboard() {
                           />
                           <div className="flex items-center justify-between">
                             <span className={draft.status === "error" ? "text-rose-400" : "text-emerald-400"}>
-                              {draft.status === "saved" ? "Review saved" : draft.status === "error" ? draft.error : ""}
+                              {draft.status === "saved"
+                                ? draft.savedAt ? `Reviewed ${formatSavedAt(draft.savedAt)}` : "Review saved"
+                                : draft.status === "error" ? draft.error : ""}
                             </span>
                             <button
                               onClick={() => submitReview(sessionData.session_id, flag)}

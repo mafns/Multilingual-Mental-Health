@@ -117,6 +117,9 @@ your shell or a `.env` loader.
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CLINICIAN_TOKEN` | random, printed at startup | Shared bearer token for every clinician route. If unset, the backend generates one per run and prints it to the log. Set it explicitly for anything beyond local testing. |
+| `DATA_ENCRYPTION_KEY` | key file, see below | Fernet key that encrypts transcripts, summaries, reviews and recordings. Comma-separate several keys to rotate: the first encrypts, all are tried for reading. |
+| `DATA_KEY_FILE` | `storage/data.key` | Used when `DATA_ENCRYPTION_KEY` is unset. Created on first run with owner-only permissions. |
+| `DATA_RETENTION_DAYS` | `90` | Days a session is kept after its last activity (turn, finalize or review). `0` keeps data indefinitely. |
 | `DEPLOYMENT_REGION` | `US` | Which crisis lines to show: `US`, `IN`, `AE` or `PH`. Unknown codes show no numbers. |
 | `PUBLIC_API_URL` | `http://localhost:8000` | Address the browser uses to reach the backend; audio links start with it |
 | `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated browser origins allowed to call the backend |
@@ -135,7 +138,10 @@ your shell or a `.env` loader.
 
 ```bash
 export CLINICIAN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export DATA_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 ```
+
+Back up the encryption key separately from `storage/`. Without it, stored sessions cannot be read.
 
 ### 6. Run
 
@@ -179,29 +185,49 @@ Clinician routes require `Authorization: Bearer $CLINICIAN_TOKEN`:
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/clinician/sessions` | Review queue, highest risk first |
+| `GET /api/clinician/sessions` | Review queue, highest risk first, with each session's saved reviews |
+| `GET /api/clinician/sessions/{session_id}` | One finalized session with its reviews |
+| `DELETE /api/clinician/sessions/{session_id}` | Erase a session: state, summary, reviews and recordings |
 | `GET /api/sessions/audio/{session_id}` | Full session recording |
-| `POST /api/clinician/review` | Submit a clinician's review of a summary |
+| `POST /api/clinician/review` | Submit a clinician's review of a flag. Every review is kept. |
+| `GET /api/clinician/reviews?session_id=` | Saved reviews, oldest first, for evaluator calibration |
 
 ```bash
 curl -H "Authorization: Bearer $CLINICIAN_TOKEN" http://localhost:8000/api/clinician/sessions
 ```
 
-Patient routes (`/api/intake/greeting`, `/api/intake/turn`, `/api/intake/finalize`) are open.
+Patient routes need no account. The first `POST /api/intake/turn` of a session returns a
+`session_token`; the browser sends it back as `X-Session-Token` on later turns, on
+`POST /api/intake/finalize` and on `DELETE /api/intake/session/{session_id}` (the patient
+withdrawing). Finalize returns only a receipt; the clinical summary goes to clinicians.
 
 ## Data on disk
 
 | Path | Contents |
 | --- | --- |
-| `storage/sessions.db` | In-progress intake sessions (SQLite) |
-| `storage/sessions/<id>/` | Per-session turn audio and stitched `master.wav` |
+| `storage/sessions.db` | Session state, finalized summaries and clinician reviews. Transcripts and clinical content are encrypted. |
+| `storage/sessions/<id>/` | Encrypted turn recordings and stitched `master.wav.enc` |
+| `storage/data.key` | Encryption key, when `DATA_ENCRYPTION_KEY` is not set |
 | `storage/qdrant_db/` | Guideline index |
-| `sessions_store.jsonl` | Finalized session summaries (the clinician queue) |
-| `training_data_log.jsonl` | Clinician review submissions |
-| `<system temp>/tts_cache/` | Synthesized prompts |
+| `<system temp>/tts_cache/` | Synthesized prompts (assistant speech only) |
 
-All of these are git-ignored. They contain patient voice recordings and transcripts, so treat
-the machine as holding health data.
+All of these are git-ignored. Recordings are decrypted only into a temporary folder while a
+session is finalized, and the uploaded browser audio is deleted once each turn is decoded.
+Session ids, language, region, risk flags and timestamps stay unencrypted so the queue can be
+sorted and old sessions purged.
+
+Sessions past `DATA_RETENTION_DAYS` are purged at startup and every six hours. To act by hand:
+
+```bash
+python -m app.retention purge                      # delete expired sessions now
+python -m app.retention delete SES-XXXXXXXXXXXX    # erase one session everywhere
+```
+
+Older installs kept summaries and reviews in plaintext `sessions_store.jsonl` and
+`training_data_log.jsonl`. The backend imports them into the encrypted database at startup
+(collapsing duplicate summaries) and renames them to `*.imported-<time>`. Delete those files
+once you have checked the import, or run `python -m app.retention import-legacy --delete-plaintext`.
+Recordings made before this change stay as plain `.wav`/`.mp3` files until they are purged.
 
 ## Testing
 
