@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Mic, Square, PhoneCall, ShieldAlert, ShieldCheck, CheckCircle2, Loader2, Volume2 } from "lucide-react";
 import { isRtl, stringsFor } from "./i18n";
+import { API_BASE } from "@/lib/api";
 
 interface CrisisResource {
   region?: string;
@@ -85,7 +86,7 @@ export default function PatientIntake() {
   const openConsent = async () => {
     setConsentStep(true);
     try {
-      const res = await fetch(`http://localhost:8000/api/config/locale?language=${language}`);
+      const res = await fetch(`${API_BASE}/api/config/locale?language=${language}`);
       if (res.ok) setLocaleConfig(await res.json());
     } catch (e) {
       console.error("Failed to load locale config:", e);
@@ -134,7 +135,7 @@ export default function PatientIntake() {
 
     // Fetch and play initial greeting TTS
     try {
-      const res = await fetch(`http://localhost:8000/api/intake/greeting?language=${language}`);
+      const res = await fetch(`${API_BASE}/api/intake/greeting?language=${language}`);
       let greetingAudioUrl: string | null = null;
       if (res.ok) {
         const data = await res.json();
@@ -193,7 +194,7 @@ export default function PatientIntake() {
   };
 
   const finalizeSession = (sid: string, onDone?: () => void) => {
-    fetch("http://localhost:8000/api/intake/finalize", {
+    fetch(`${API_BASE}/api/intake/finalize`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sid }),
@@ -213,7 +214,7 @@ export default function PatientIntake() {
     formData.append("consent_version", localeConfig?.consent_version ?? "");
 
     try {
-      const res = await fetch("http://localhost:8000/api/intake/turn", {
+      const res = await fetch(`${API_BASE}/api/intake/turn`, {
         method: "POST",
         body: formData,
       });

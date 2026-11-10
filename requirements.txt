@@ -23,7 +23,8 @@ librosa>=0.10.1
 
 # Offline RAG & Vector Database
 qdrant-client>=1.10.0
-fastembed>=0.3.0# Optional: pypdf>=4.0 to ingest PDF guideline sources from assets/guidelines/sources/
+fastembed>=0.3.0
+# Optional: pypdf>=4.0 to ingest PDF guideline sources from assets/guidelines/sources/
 
 # Tests
 pytest>=8.0

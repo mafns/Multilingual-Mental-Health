@@ -9,6 +9,7 @@ from app.align import align_quote_to_audio
 from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, normalize_text, IDIOM_LEXICON
 from app.knowledge_base import search_clinical_evidence, format_evidence_for_prompt
 from app.citations import ground_citation
+from app.config import OLLAMA_URL, PUBLIC_API_URL
 
 log = logging.getLogger("evaluator")
 
@@ -18,7 +19,7 @@ EVALUATOR_MODELS = [
 ]
 
 client = instructor.from_openai(
-    OpenAI(base_url="http://localhost:11434/v1", api_key="ollama"),
+    OpenAI(base_url=f"{OLLAMA_URL}/v1", api_key="ollama"),
     mode=instructor.Mode.JSON
 )
 
@@ -149,7 +150,7 @@ FULL DIALOGUE TRANSCRIPT:
         transcript=patient_text,
         words=all_words,
         ranked_flags=ranked_flags,
-        audio_url=f"http://localhost:8000/api/sessions/audio/{session_id}"
+        audio_url=f"{PUBLIC_API_URL}/api/sessions/audio/{session_id}"
     )
 
 
