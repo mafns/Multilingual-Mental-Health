@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
+import { API_BASE } from "@/lib/api";
 
 interface ProsodyMetrics {
   duration_s: number;
@@ -74,7 +75,6 @@ interface IntakeSessionSummary {
   consent_version?: string | null;
 }
 
-const API_BASE = "http://localhost:8000";
 const TOKEN_STORAGE_KEY = "clinician_token";
 
 interface ReviewDraft {
