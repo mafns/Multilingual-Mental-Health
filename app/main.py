@@ -31,6 +31,7 @@ from app.interviewer import generate_next_intake_question, _generate_intake_clos
 from app.evaluator import evaluate_intake_session
 from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
 from app.session_store import SQLiteSessionStore, utc_now_iso
+from app.config import CORS_ORIGINS, PUBLIC_API_URL
 from app.data_crypto import ENCRYPTED_SUFFIX, encrypt_bytes, encrypt_file, read_encrypted_file
 from app.retention import PURGE_INTERVAL_S, delete_session, import_legacy_logs, purge_expired
 
@@ -41,7 +42,7 @@ log = logging.getLogger("intake")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -145,7 +146,7 @@ def _speech_url(text: str, language: str) -> str | None:
     except Exception:
         log.exception("TTS could not start for language=%s; falling back to text-only", language)
         return None
-    return f"http://localhost:8000/api/tts/{key}"
+    return f"{PUBLIC_API_URL}/api/tts/{key}"
 
 def validate_session_id(sid: str) -> str:
     if not sid or not re.match(r"^SES-[A-Za-z0-9_-]{6,36}$", sid):

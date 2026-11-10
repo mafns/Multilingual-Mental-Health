@@ -4,11 +4,12 @@ from typing import List, Dict, Any, Optional
 from pydantic import BaseModel, Field
 import httpx
 
+from app.config import OLLAMA_URL
+
 log = logging.getLogger("interviewer")
 
 # Native Ollama API: grammar-constrained JSON (no parse-and-retry round trips) and keep_alive,
 # so the model stays loaded between patient turns instead of reloading after Ollama's 5 minute default.
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
 INTERVIEWER_MODEL = os.getenv("INTERVIEWER_MODEL", "qwen2.5:3b")
 OLLAMA_KEEP_ALIVE = os.getenv("OLLAMA_KEEP_ALIVE", "30m")
 _http = httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(30.0, connect=2.0))
