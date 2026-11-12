@@ -85,18 +85,12 @@ ollama serve                       # skip if the Ollama app is already running
 ### 3. Voices (optional)
 
 English uses the local Kokoro engine when its model files are present; otherwise every
-language uses Edge-TTS, which needs internet access. To use Kokoro, download
-`kokoro-v0_19.onnx` and `voices.bin` from the
-[kokoro-onnx model files release](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files)
-and place them at:
+language uses Edge-TTS, which needs internet access. To use Kokoro, download its model files
+(about 330 MB) into `assets/voices/`:
 
+```bash
+python download_voices.py
 ```
-assets/voices/kokoro-v0_19.onnx
-assets/voices/voices.bin
-```
-
-> `download_voices.py` currently downloads Piper voices, which the app does not use.
-> Download the Kokoro files by hand until that script is fixed.
 
 Check speech synthesis with `python test_tts.py`.
 
@@ -110,17 +104,37 @@ because the embedded Qdrant database is locked while the server runs.
 python -m app.rag_ingest
 ```
 
-The index is written to `storage/qdrant_db`. The first run downloads a small embedding model.
-On `main`, extra institutional protocols can be added as Markdown files in `assets/protocols/`.
+The index is written to `storage/qdrant_db`. The first run downloads a small multilingual
+embedding model. The bundled guideline summaries are in `assets/guidelines/core/`; licensed full
+texts go in the git-ignored `assets/guidelines/sources/`, and institutional protocols can be added
+as Markdown files in `assets/protocols/`.
 
 ### 5. Configure
 
-Copy the variables you need into your shell or a `.env` loader. Only `CLINICIAN_TOKEN` matters
-for a local run.
+Every setting is an environment variable with a working default for a local run. Set them in
+your shell or a `.env` loader.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `CLINICIAN_TOKEN` | random, printed at startup | Shared bearer token for every clinician route. If unset, the backend generates one per run and prints it to the log. Set it explicitly for anything beyond local testing. |
+| `DATA_ENCRYPTION_KEY` | key file, see below | Fernet key that encrypts transcripts, summaries, reviews and recordings. Comma-separate several keys to rotate: the first encrypts, all are tried for reading. |
+| `DATA_KEY_FILE` | `storage/data.key` | Used when `DATA_ENCRYPTION_KEY` is unset. Created on first run with owner-only permissions. |
+| `DATA_RETENTION_DAYS` | `90` | Days a session is kept after its last activity (turn, finalize or review). `0` keeps data indefinitely. |
+| `DEPLOYMENT_REGION` | `US` | Which crisis lines to show: `US`, `IN`, `AE` or `PH`. Unknown codes show no numbers. |
+| `PUBLIC_API_URL` | `http://localhost:8000` | Address the browser uses to reach the backend; audio links start with it |
+| `CORS_ORIGINS` | `http://localhost:3000,http://127.0.0.1:3000` | Comma-separated browser origins allowed to call the backend |
+| `NEXT_PUBLIC_API_URL` | `http://localhost:8000` | Frontend only: where the frontend sends API calls. Set it in `frontend/.env.local` |
+| `OLLAMA_URL` | `http://localhost:11434` | Ollama server, for the interviewer and the evaluator |
+| `INTERVIEWER_MODEL` | `qwen2.5:3b` | Interviewer model |
+| `OLLAMA_KEEP_ALIVE` | `30m` | How long Ollama keeps the interviewer loaded |
+| `EVALUATOR_MODELS` | `qwen2.5:7b,qwen2.5:3b` | Evaluator models to try in order, before falling back to a rule-based summary |
+| `WHISPER_MODEL` | `large-v3-turbo` on GPU, `small` on CPU | Whisper model size |
+| `WHISPER_DEVICE` | `auto` | Set `cpu` to skip CUDA |
+| `WHISPER_CPU_THREADS` | CPU count, up to 8 | CPU threads for Whisper |
+| `WHISPER_BEAM_SIZE` | `5` on GPU, `1` on CPU | Decoding beam size |
+| `RAG_STORAGE_DIR` | `storage/qdrant_db` | Guideline index location |
+| `RAG_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Embedding model for the index |
+| `FASTEMBED_CACHE_DIR` | `storage/fastembed_cache` | Where the embedding model is cached |
 | `INTERVIEWER_TIMEOUT_S` | `90` | How long one interviewer turn may take before the stock fallback line is used. Lower it on a GPU. |
 | `EVALUATOR_NUM_CTX` | `8192` | Context window for the end-of-session evaluator. Hindi and Arabic sessions overflow Ollama's 4096 default. |
 | `EVALUATOR_TIMEOUT_S` | `900` | How long the evaluator may run. A CPU-only 7b run takes 4 to 7 minutes. |
@@ -128,9 +142,10 @@ for a local run.
 
 ```bash
 export CLINICIAN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
+export DATA_ENCRYPTION_KEY="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
 ```
 
-More variables arrive with the open pull requests; see [Coming in open pull requests](#coming-in-open-pull-requests).
+Back up the encryption key separately from `storage/`. Without it, stored sessions cannot be read.
 
 ### 6. Run
 
@@ -151,14 +166,22 @@ npm run dev
 
 Then open:
 
-- **Patient intake:** http://localhost:3000/intake
-- **Clinician dashboard:** http://localhost:3000/clinician
+- **Patient intake:** http://localhost:3000 (also at `/intake`)
+- **Clinician dashboard:** http://localhost:3000/clinician. Paste the clinician token when asked.
 
-On `main` the dashboard still calls routes that do not exist, so it shows no sessions; PR #2
-connects it to the clinician API. Until then, use the API directly (below).
+The intake asks for recording and AI consent before it starts.
 
-The frontend calls the backend at `http://localhost:8000`, and the backend only accepts
-browser requests from `http://localhost:3000`, so keep these ports or change both sides.
+To open the app from another device, such as a phone on the same network, point both sides at
+the backend machine's address. For example, if it is `192.168.1.20`:
+
+```bash
+PUBLIC_API_URL=http://192.168.1.20:8000 CORS_ORIGINS=http://192.168.1.20:3000 \
+  uvicorn app.main:app --host 0.0.0.0 --port 8000
+echo "NEXT_PUBLIC_API_URL=http://192.168.1.20:8000" > frontend/.env.local
+```
+
+Browsers only allow the microphone on `https://` pages or `localhost`, so a phone needs the app
+served over HTTPS (for example behind a reverse proxy) to record.
 
 ## Clinician API
 
@@ -166,71 +189,60 @@ Clinician routes require `Authorization: Bearer $CLINICIAN_TOKEN`:
 
 | Route | Purpose |
 | --- | --- |
-| `GET /api/clinician/sessions` | Review queue, highest risk first |
+| `GET /api/clinician/sessions` | Review queue, highest risk first, with each session's saved reviews |
+| `GET /api/clinician/sessions/{session_id}` | One finalized session with its reviews |
+| `DELETE /api/clinician/sessions/{session_id}` | Erase a session: state, summary, reviews and recordings |
 | `GET /api/sessions/audio/{session_id}` | Full session recording |
-| `POST /api/clinician/review` | Submit a clinician's review of a summary |
+| `POST /api/clinician/review` | Submit a clinician's review of a flag. Every review is kept. |
+| `GET /api/clinician/reviews?session_id=` | Saved reviews, oldest first, for evaluator calibration |
 
 ```bash
 curl -H "Authorization: Bearer $CLINICIAN_TOKEN" http://localhost:8000/api/clinician/sessions
 ```
 
-Patient routes (`/api/intake/greeting`, `/api/intake/turn`, `/api/intake/finalize`) are open.
+Patient routes need no account. The first `POST /api/intake/turn` of a session returns a
+`session_token`; the browser sends it back as `X-Session-Token` on later turns, on
+`POST /api/intake/finalize` and on `DELETE /api/intake/session/{session_id}` (the patient
+withdrawing). Finalize returns only a receipt; the clinical summary goes to clinicians.
 
 ## Data on disk
 
 | Path | Contents |
 | --- | --- |
-| `storage/sessions/<id>/` | Per-session turn audio and stitched `master.mp3` |
+| `storage/sessions.db` | Session state, finalized summaries and clinician reviews. Transcripts and clinical content are encrypted. |
+| `storage/sessions/<id>/` | Encrypted turn recordings and stitched `master.wav.enc` |
+| `storage/data.key` | Encryption key, when `DATA_ENCRYPTION_KEY` is not set |
 | `storage/qdrant_db/` | Guideline index |
-| `sessions_store.jsonl` | Finalized session summaries (the clinician queue) |
-| `training_data_log.jsonl` | Clinician review submissions |
-| `<system temp>/tts_cache/` | Synthesized prompts |
+| `<system temp>/tts_cache/` | Synthesized prompts (assistant speech only) |
 
-All of these are git-ignored. They contain patient voice recordings and transcripts, so treat
-the machine as holding health data.
+All of these are git-ignored. Recordings are decrypted only into a temporary folder while a
+session is finalized, and the uploaded browser audio is deleted once each turn is decoded.
+Session ids, language, region, risk flags and timestamps stay unencrypted so the queue can be
+sorted and old sessions purged.
+
+Sessions past `DATA_RETENTION_DAYS` are purged at startup and every six hours. To act by hand:
+
+```bash
+python -m app.retention purge                      # delete expired sessions now
+python -m app.retention delete SES-XXXXXXXXXXXX    # erase one session everywhere
+```
+
+Older installs kept summaries and reviews in plaintext `sessions_store.jsonl` and
+`training_data_log.jsonl`. The backend imports them into the encrypted database at startup
+(collapsing duplicate summaries) and renames them to `*.imported-<time>`. Delete those files
+once you have checked the import, or run `python -m app.retention import-legacy --delete-plaintext`.
+Recordings made before this change stay as plain `.wav`/`.mp3` files until they are purged.
 
 ## Testing
 
 ```bash
+pytest                             # backend tests, no models or network needed (ffmpeg required)
 python run_benchmarks.py           # crisis gate + evaluator over EN/HI/AR/TL cases (needs Ollama)
 python test_tts.py                 # speech synthesis in all four languages
 cd frontend && npm run lint
 ```
 
-## Coming in open pull requests
-
-Several features are still in draft pull requests. Until they merge, `main` behaves as described
-above. Merge #2 before #4, and #4 before #8, because each builds on the one before.
-
-| PR | What changes for setup and use |
-| --- | --- |
-| #1 | Sessions persist in SQLite at `storage/sessions.db` and survive backend restarts. |
-| #2 | The clinician dashboard asks for the clinician token and uses the authenticated API. |
-| #3 | Final summaries fall back to `qwen2.5:3b`, then to a rule-based summary, when the 7b model is unavailable. Adds `EVALUATOR_MODELS`. |
-| #4 | Clinician playback jumps to the exact spoken phrase behind each flag. |
-| #5 | Prosody measured per patient turn and shown on the dashboard. Adds `tests/`. |
-| #6 | Crisis helplines follow `DEPLOYMENT_REGION` instead of the patient's language. The intake asks for recording and AI consent first. Right-to-left layout for Arabic. |
-| #7 | Guidelines move to `assets/guidelines/core/*.json`; licensed texts go in the git-ignored `assets/guidelines/sources/`. Multilingual embedding model; every flag must cite a guideline. Adds `pytest`. |
-| #8 | Faster voice loop: bigger Whisper model, streamed speech, kept-warm Ollama model. Adds the Whisper and Ollama variables below. `/` becomes the intake page. |
-
-Environment variables those pull requests add:
-
-| Variable | Default | PR | Purpose |
-| --- | --- | --- | --- |
-| `DEPLOYMENT_REGION` | `US` | #6 | Which crisis lines to show: `US`, `IN`, `AE` or `PH`. Unknown codes show no numbers. |
-| `EVALUATOR_MODELS` | `qwen2.5:7b,qwen2.5:3b` | #3 | Evaluator models to try, in order |
-| `RAG_STORAGE_DIR` | `storage/qdrant_db` | #7 | Guideline index location |
-| `RAG_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | #7 | Embedding model for the index |
-| `FASTEMBED_CACHE_DIR` | `storage/fastembed_cache` | #7 | Where the embedding model is cached |
-| `WHISPER_MODEL` | `large-v3-turbo` on GPU, `small` on CPU | #8 | Whisper model size |
-| `WHISPER_DEVICE` | `auto` | #8 | Set `cpu` to skip CUDA |
-| `WHISPER_CPU_THREADS` | CPU count, up to 8 | #8 | CPU threads for Whisper |
-| `WHISPER_BEAM_SIZE` | `5` on GPU, `1` on CPU | #8 | Decoding beam size |
-| `OLLAMA_URL` | `http://localhost:11434` | #8 | Ollama server |
-| `INTERVIEWER_MODEL` | `qwen2.5:3b` | #8 | Interviewer model |
-| `OLLAMA_KEEP_ALIVE` | `30m` | #8 | How long Ollama keeps the interviewer loaded |
-
-Once these merge, run the tests with `pytest`.
+GitHub Actions runs `pytest`, the frontend lint and a TypeScript check on every pull request.
 
 ## Before deploying
 
@@ -247,7 +259,7 @@ Once these merge, run the tests with `pytest`.
 
 - **`Connection refused` on port 11434:** Ollama is not running. Start it with `ollama serve`.
 - **`model "qwen2.5:7b" not found`:** run `ollama pull qwen2.5:7b`.
-- **No session recording, or `master.mp3` missing:** ffmpeg is not on `PATH`.
+- **No session recording, or `master.wav` missing:** ffmpeg is not on `PATH`.
 - **Qdrant "already accessed by another instance" error:** stop the backend before running
   `python -m app.rag_ingest`.
 - **No voice in Hindi, Arabic or Tagalog:** Edge-TTS needs internet access. The intake

@@ -103,3 +103,15 @@ class ClinicianReviewSubmission(BaseModel):
     revised_safety_risk: Optional[SafetyRiskLevel] = None
     clinician_notes: str
     reviewer_id: Optional[str] = "clinician_on_duty"
+class ClinicianReviewRecord(ClinicianReviewSubmission):
+    timestamp: str
+
+class ClinicianSessionView(IntakeSessionSummary):
+    """A finalized session as the clinician dashboard sees it, with its saved reviews."""
+    finalized_at: Optional[str] = None
+    reviews: List[ClinicianReviewRecord] = []
+
+class IntakeFinalizeReceipt(BaseModel):
+    """What the patient's browser gets back. The clinical summary is for clinicians only."""
+    session_id: str
+    status: Literal["finalized"] = "finalized"
