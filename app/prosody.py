@@ -11,6 +11,13 @@ SAMPLE_RATE = 16000
 FRAME_LENGTH = 1024
 HOP_LENGTH = 256
 SILENCE_TOP_DB = 30
+# On noisy mics the gaps between words sit well above "peak - 30 dB" (on DAIC-WOZ they are only
+# ~10 dB below speech), so silence is also anything within this margin of the recording's noise
+# floor, taken as a low percentile of frame energy. Clean recordings keep the peak-based rule.
+NOISE_FLOOR_PERCENTILE = 5
+NOISE_MARGIN_DB = 6.0
+# Never treat anything this close to the peak as silence, even on very flat recordings
+MIN_SPEECH_RANGE_DB = 12.0
 # Gaps shorter than this are articulation (stops, breaths between syllables), not pauses
 MIN_PAUSE_S = 0.25
 # Gaps at least this long count as clinically significant hesitations
@@ -43,9 +50,28 @@ def load_pcm16k(audio_path: str) -> np.ndarray:
         return y.astype(np.float32)
 
 
-def _speech_segments(y: np.ndarray) -> List[tuple]:
-    """Returns non-silent (start, end) sample intervals, with sub-pause gaps merged."""
-    intervals = librosa.effects.split(y, top_db=SILENCE_TOP_DB, frame_length=FRAME_LENGTH, hop_length=HOP_LENGTH)
+def _frame_db(y: np.ndarray) -> np.ndarray:
+    rms = librosa.feature.rms(y=y, frame_length=FRAME_LENGTH, hop_length=HOP_LENGTH)[0]
+    return librosa.amplitude_to_db(rms, ref=1.0)
+
+
+def noise_floor_db(recordings: Sequence[np.ndarray]) -> Optional[float]:
+    """Background level shared by recordings from one microphone, in dB."""
+    frames = [_frame_db(y) for y in recordings if len(y) >= FRAME_LENGTH]
+    return float(np.percentile(np.concatenate(frames), NOISE_FLOOR_PERCENTILE)) if frames else None
+
+
+def _speech_segments(y: np.ndarray, floor_db: Optional[float] = None) -> List[tuple]:
+    """Returns non-silent (start, end) sample intervals, with sub-pause gaps merged. floor_db lets a
+    session share one noise floor, since a single short answer may contain almost no silence."""
+    if len(y) < FRAME_LENGTH:
+        return []
+    db = _frame_db(y)
+    floor = noise_floor_db([y]) if floor_db is None else floor_db
+    peak = float(db.max())
+    threshold = min(max(peak - SILENCE_TOP_DB, floor + NOISE_MARGIN_DB), peak - MIN_SPEECH_RANGE_DB)
+    loud = np.flatnonzero(np.diff(np.concatenate([[0], (db >= threshold).astype(int), [0]])))
+    intervals = [(int(a) * HOP_LENGTH, min(len(y), int(b) * HOP_LENGTH)) for a, b in zip(loud[::2], loud[1::2])]
     merged: List[list] = []
     for start, end in intervals:
         if merged and (start - merged[-1][1]) / SAMPLE_RATE < MIN_PAUSE_S:
@@ -72,10 +98,10 @@ def _voiced_f0(y: np.ndarray, segments: Sequence[tuple]) -> np.ndarray:
     return np.concatenate(voiced) if voiced else np.array([], dtype=np.float64)
 
 
-def _measure(y: np.ndarray, word_count: Optional[int]) -> Dict[str, Any]:
+def _measure(y: np.ndarray, word_count: Optional[int], floor_db: Optional[float] = None) -> Dict[str, Any]:
     """Raw measurements for one recording; aggregation and flags happen later."""
     duration = float(len(y)) / SAMPLE_RATE
-    segments = _speech_segments(y) if duration > 0 else []
+    segments = _speech_segments(y, floor_db) if duration > 0 else []
     if not segments:
         return {"duration_s": duration, "span_s": 0.0, "speech_s": 0.0, "gaps": [], "words": word_count, "f0": np.array([])}
 
@@ -192,15 +218,23 @@ def analyze_session_prosody(turn_paths: Sequence[str], turn_word_counts: Sequenc
     gaps between turns (interviewer speaking, mic restarts) never count as patient pauses.
     Returns the pooled session telemetry plus a per-turn breakdown under "turns".
     """
+    audio: List[tuple] = []
+    for idx, path in enumerate(turn_paths):
+        try:
+            audio.append((idx, load_pcm16k(path)))
+        except Exception:
+            log.exception("Error decoding %s", path)
+    floor = noise_floor_db([y for _, y in audio])
+
     measures: List[Dict[str, Any]] = []
     turns: List[Dict[str, Any]] = []
     offset = 0.0
-    for idx, path in enumerate(turn_paths):
+    for idx, y in audio:
         words = turn_word_counts[idx] if idx < len(turn_word_counts) else None
         try:
-            m = _measure(load_pcm16k(path), words)
+            m = _measure(y, words, floor)
         except Exception:
-            log.exception("Error extracting acoustic prosody from %s", path)
+            log.exception("Error extracting acoustic prosody from %s", turn_paths[idx])
             continue
         measures.append(m)
         turn = _clinical_flags(_summarize([m]))

@@ -162,3 +162,41 @@ def test_evaluator_flags_always_carry_grounded_citations(monkeypatch):
     for flag in summary.ranked_flags:
         assert guidelines.get_guideline(flag.guideline_id) is not None
         assert flag.evidence_citation
+
+
+def test_long_interviews_are_evaluated_in_parts_and_fall_back_whole(monkeypatch):
+    from app import evaluator
+    from app.schemas import EvaluatorPayload, ExtractedClinicalEntity
+
+    def entity(quote):
+        return ExtractedClinicalEntity(verbatim_quote=quote, english_translation=quote, cluster="affect_mood",
+                                       four_p_factor="perpetuating", symptom_domain="affective",
+                                       symptom_severity="moderate", safety_risk="none", contextual_justification="x",
+                                       guideline_id="DSM5-MDD-CRIT-A", evidence_citation="x")
+
+    dialogue = []
+    for i in range(6):
+        dialogue += [{"role": "assistant", "content": f"question {i}"}, {"role": "user", "content": "a" * 40}]
+    parts = evaluator._dialogue_parts(dialogue, 100)
+    assert len(parts) == 3 and all(p[0]["role"] == "assistant" for p in parts)
+    assert evaluator._dialogue_parts(dialogue, 10_000) == [dialogue]
+
+    prompts = []
+
+    def fake(prompt):
+        prompts.append(prompt)
+        return EvaluatorPayload(summary_narrative=f"n{len(prompts)}", entities=[entity("i feel low"), entity(f"q{len(prompts)}")])
+
+    monkeypatch.setattr(evaluator, "MAX_DIALOGUE_CHARS", 100)
+    monkeypatch.setattr(evaluator, "search_clinical_evidence", lambda q, top_k=4: [])
+    monkeypatch.setattr(evaluator, "_run_llm_evaluator", fake)
+    records = [{"text": "i feel low", "words": []}]
+    summary = evaluator.evaluate_intake_session("s1", dialogue, records, "en", False)
+    assert len(prompts) == 3 and "PART 2 OF 3" in prompts[1]
+    # The repeated quote is reported once
+    assert sorted(f.verbatim_quote for f in summary.ranked_flags) == ["i feel low", "q1", "q2", "q3"]
+
+    calls = iter([EvaluatorPayload(summary_narrative="n", entities=[entity("q")]), None])
+    monkeypatch.setattr(evaluator, "_run_llm_evaluator", lambda prompt: next(calls))
+    summary = evaluator.evaluate_intake_session("s1", dialogue, records, "en", False)
+    assert summary.summary_narrative.startswith("Automated fallback summary")

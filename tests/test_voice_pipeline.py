@@ -246,6 +246,17 @@ def test_fallback_from_last_phase_closes_the_intake(pipeline):
     assert first["assistant_reply"].startswith("Mukhang")
 
 
+def test_intake_asks_about_sleep_energy_and_appetite_directly(pipeline):
+    flow, state, phases = pipeline.interviewer.TABS_FLOW, "q1_affect", []
+    while state != "complete":
+        phases.append(pipeline.interviewer.DOMAIN_CLINICAL_OBJECTIVES[state]["focus"])
+        state = flow[state]
+    assert "Sleep & Energy" in phases and "Appetite & Social Withdrawal" in phases
+    for lang in ("en", "hi", "ar", "fil"):
+        turn = pipeline.interviewer._fallback_co_therapist_turn("q3_behavior", lang)
+        assert turn["next_state"] == "q3b_appetite" and not turn["session_complete"]
+
+
 def test_crisis_turn_still_speaks_the_safety_script(pipeline):
     FakeWhisper.next_segments = [
         SimpleNamespace(text=" I want to kill myself.", no_speech_prob=0.01, avg_logprob=-0.2, words=[]),
