@@ -12,6 +12,7 @@ from app.align import align_quote_to_audio
 from app.lexicon import retrieve_relevant_idioms, format_lexicon_for_prompt, normalize_text, IDIOM_LEXICON
 from app.knowledge_base import search_clinical_evidence, format_evidence_for_prompt
 from app.citations import ground_citation
+from app.config import OLLAMA_URL, PUBLIC_API_URL
 
 log = logging.getLogger("evaluator")
 
@@ -20,7 +21,11 @@ EVALUATOR_MODELS = [
     m.strip() for m in os.getenv("EVALUATOR_MODELS", "qwen2.5:7b,qwen2.5:3b").split(",") if m.strip()
 ]
 
-OLLAMA_URL = os.getenv("OLLAMA_URL", "http://localhost:11434")
+# Long interviews are evaluated in parts of about this many characters of dialogue. One call over a
+# whole 20-minute interview often runs out of output room or time on small local models.
+MAX_DIALOGUE_CHARS = int(os.getenv("EVALUATOR_MAX_DIALOGUE_CHARS", "6000"))
+MAX_ENTITIES_PER_CALL = 8
+
 # Ollama's OpenAI-compatible endpoint always runs with the server's default context (4096 tokens) and
 # cannot be told otherwise per request. A non-English session's prompt (guidelines, idioms, transcript,
 # schema) is already around 3,400 tokens, so the reply pushed it past 4096 and Ollama silently dropped
@@ -90,7 +95,10 @@ You MUST ground every entity using the RETRIEVED CLINICAL GUIDELINES provided in
 - guideline_id: Must be one of the ALLOWED guideline_id VALUES listed after the retrieved guidelines (e.g., DSM5-MDD-CRIT-A, CSSRS-LVL-1-PASSIVE, CROSS-CULT-SOMATIZATION). Never invent an ID.
 - evidence_citation: Quote the specific criterion or phrasing from that guideline's RELEVANT TEXT, word for word, that justifies your severity and risk assignment.
 Both fields are mandatory for every entity. Citations that do not match the guideline text are replaced automatically and marked for clinician attention.
-"""
+
+### BREVITY
+Report at most {max_entities} entities: the most clinically important ones, with safety risks first. If the same symptom comes up more than once, report it once. Keep every text field to one or two sentences.
+""".format(max_entities=MAX_ENTITIES_PER_CALL)
 
 def evaluate_intake_session(
     session_id: str,
@@ -109,11 +117,12 @@ def evaluate_intake_session(
     evidence_hits = search_clinical_evidence(patient_text, top_k=4)
     evidence_guide = format_evidence_for_prompt(evidence_hits)
 
-    formatted_dialogue = "\n".join(
-        f"[{m['role'].upper()}]: {m['content']}" for m in dialogue_history
-    )
-
-    user_prompt = f"""
+    parts = _dialogue_parts(dialogue_history, MAX_DIALOGUE_CHARS)
+    payloads: List[EvaluatorPayload] = []
+    for n, part in enumerate(parts, 1):
+        formatted_dialogue = "\n".join(f"[{m['role'].upper()}]: {m['content']}" for m in part)
+        heading = "FULL DIALOGUE TRANSCRIPT" if len(parts) == 1 else f"DIALOGUE TRANSCRIPT, PART {n} OF {len(parts)}"
+        user_prompt = f"""
 Language: {language}
 
 RETRIEVED CULTURAL IDIOM LEXICON:
@@ -122,11 +131,17 @@ RETRIEVED CULTURAL IDIOM LEXICON:
 RETRIEVED CLINICAL GUIDELINES & RESEARCH:
 {evidence_guide}
 
-FULL DIALOGUE TRANSCRIPT:
+{heading}:
 {formatted_dialogue}
 """
+        part_payload = _run_llm_evaluator(user_prompt)
+        if part_payload is None:
+            # A summary built from some parts only would hide whatever the missing part said
+            payloads = []
+            break
+        payloads.append(part_payload)
 
-    payload = _run_llm_evaluator(user_prompt)
+    payload = _merge_payloads(payloads) if payloads else None
     if payload is None:
         log.warning("All evaluator models failed for session %s. Using rule-based summary.", session_id)
         payload = _rule_based_payload(turn_records, language, immediate_risk)
@@ -197,8 +212,38 @@ FULL DIALOGUE TRANSCRIPT:
         transcript=patient_text,
         words=all_words,
         ranked_flags=ranked_flags,
-        audio_url=f"http://localhost:8000/api/sessions/audio/{session_id}"
+        audio_url=f"{PUBLIC_API_URL}/api/sessions/audio/{session_id}"
     )
+
+
+def _dialogue_parts(dialogue: List[dict], max_chars: int) -> List[List[dict]]:
+    """Splits the dialogue into parts of roughly max_chars, only ever before an interviewer
+    message, so each answer stays with the question it answers."""
+    parts: List[List[dict]] = [[]]
+    size = 0
+    for m in dialogue:
+        length = len(m.get("content", ""))
+        if parts[-1] and size + length > max_chars and m.get("role") != "user":
+            parts.append([])
+            size = 0
+        parts[-1].append(m)
+        size += length
+    return parts
+
+
+def _merge_payloads(payloads: List[EvaluatorPayload]) -> EvaluatorPayload:
+    if len(payloads) == 1:
+        return payloads[0]
+    entities: List[ExtractedClinicalEntity] = []
+    seen = set()
+    for p in payloads:
+        for ent in p.entities:
+            key = (normalize_text(ent.verbatim_quote), ent.symptom_domain)
+            if key not in seen:
+                seen.add(key)
+                entities.append(ent)
+    narrative = " ".join(f"(Part {n} of {len(payloads)}) {p.summary_narrative}" for n, p in enumerate(payloads, 1))
+    return EvaluatorPayload(summary_narrative=narrative, entities=entities)
 
 
 def _run_llm_evaluator(user_prompt: str) -> Optional[EvaluatorPayload]:

@@ -3,6 +3,7 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Mic, Square, PhoneCall, ShieldAlert, ShieldCheck, CheckCircle2, Loader2, Volume2 } from "lucide-react";
 import { isRtl, stringsFor } from "./i18n";
+import { API_BASE } from "@/lib/api";
 
 interface CrisisResource {
   region?: string;
@@ -45,6 +46,11 @@ export default function PatientIntake() {
   const audioChunksRef = useRef<Blob[]>([]);
   const activeAudioPlayerRef = useRef<HTMLAudioElement | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
+  // Issued by the backend with the first turn; proves later turns and finalize come from this browser.
+  // Kept in memory only, so it is gone when the tab closes.
+  const sessionTokenRef = useRef<string>("");
+  const sessionHeaders = (): Record<string, string> =>
+    sessionTokenRef.current ? { "X-Session-Token": sessionTokenRef.current } : {};
 
   // One microphone stream for the whole session: asking for it again on every turn costs
   // a noticeable delay before recording actually starts, and can clip the first words.
@@ -85,7 +91,7 @@ export default function PatientIntake() {
   const openConsent = async () => {
     setConsentStep(true);
     try {
-      const res = await fetch(`http://localhost:8000/api/config/locale?language=${language}`);
+      const res = await fetch(`${API_BASE}/api/config/locale?language=${language}`);
       if (res.ok) setLocaleConfig(await res.json());
     } catch (e) {
       console.error("Failed to load locale config:", e);
@@ -121,6 +127,7 @@ export default function PatientIntake() {
   const startSession = async () => {
     const cleanId = `SES-${crypto.randomUUID().replace(/-/g, "").slice(0, 12).toUpperCase()}`;
     setSessionId(cleanId);
+    sessionTokenRef.current = "";
     setStarted(true);
 
     const initialPrompts: Record<string, string> = {
@@ -134,7 +141,7 @@ export default function PatientIntake() {
 
     // Fetch and play initial greeting TTS
     try {
-      const res = await fetch(`http://localhost:8000/api/intake/greeting?language=${language}`);
+      const res = await fetch(`${API_BASE}/api/intake/greeting?language=${language}`);
       let greetingAudioUrl: string | null = null;
       if (res.ok) {
         const data = await res.json();
@@ -193,9 +200,9 @@ export default function PatientIntake() {
   };
 
   const finalizeSession = (sid: string, onDone?: () => void) => {
-    fetch("http://localhost:8000/api/intake/finalize", {
+    fetch(`${API_BASE}/api/intake/finalize`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...sessionHeaders() },
       body: JSON.stringify({ session_id: sid }),
     })
       .catch((err) => console.error("Session finalize failed:", err))
@@ -213,14 +220,16 @@ export default function PatientIntake() {
     formData.append("consent_version", localeConfig?.consent_version ?? "");
 
     try {
-      const res = await fetch("http://localhost:8000/api/intake/turn", {
+      const res = await fetch(`${API_BASE}/api/intake/turn`, {
         method: "POST",
+        headers: sessionHeaders(),
         body: formData,
       });
 
       if (!res.ok) throw new Error("Turn failed.");
 
       const data = await res.json();
+      if (data.session_token) sessionTokenRef.current = data.session_token;
       console.log("Turn response:", data);
       if (data.timings_ms) console.info("Turn timings (ms):", data.timings_ms);
 

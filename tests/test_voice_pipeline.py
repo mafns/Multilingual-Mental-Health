@@ -81,8 +81,14 @@ def pipeline(tmp_path_factory):
     sys.modules["edge_tts"] = types.SimpleNamespace(Communicate=FakeCommunicate)
     sys.modules["app.evaluator"] = types.SimpleNamespace(evaluate_intake_session=lambda **kw: None)
     sys.modules["app.prosody"] = types.SimpleNamespace(analyze_audio_prosody=lambda *a: {}, analyze_session_prosody=lambda *a: {})
-    for name in [m for m in sys.modules if m in ("app.main", "app.asr", "app.tts", "app.interviewer")]:
-        del sys.modules[name]
+    import app as app_pkg
+    saved_attrs = dict(vars(app_pkg))
+    for name in ("app.main", "app.asr", "app.tts", "app.interviewer"):
+        sys.modules.pop(name, None)
+        # `from app import tts` reads the package attribute before sys.modules, so drop it too,
+        # or a copy imported by an earlier test (with the real edge_tts) would be reused.
+        if hasattr(app_pkg, name.split(".", 1)[1]):
+            delattr(app_pkg, name.split(".", 1)[1])
 
     from fastapi.testclient import TestClient
     import app.main as main
@@ -106,14 +112,32 @@ def pipeline(tmp_path_factory):
     os.chdir(cwd)
     sys.modules.clear()
     sys.modules.update(saved_modules)
+    for attr in ("main", "asr", "tts", "interviewer"):
+        if attr in saved_attrs:
+            setattr(app_pkg, attr, saved_attrs[attr])
+        elif hasattr(app_pkg, attr):
+            delattr(app_pkg, attr)
+
+
+# Session tokens handed out on each session's first turn, as the patient's browser keeps them.
+SESSION_TOKENS = {}
+
+
+def _token_header(session_id):
+    token = SESSION_TOKENS.get(session_id)
+    return {"X-Session-Token": token} if token else {}
 
 
 def _post_turn(p, session_id, language="en"):
-    return p.client.post(
+    res = p.client.post(
         "/api/intake/turn",
         files={"file": ("voice_turn.webm", p.clip, "audio/webm")},
         data={"language": language, "session_id": session_id, "recording_consent": "true", "ai_consent": "true"},
+        headers=_token_header(session_id),
     )
+    if res.status_code == 200 and "session_token" in res.json():
+        SESSION_TOKENS[session_id] = res.json()["session_token"]
+    return res
 
 
 def test_reply_returns_before_speech_finishes_and_audio_streams(pipeline):
@@ -231,6 +255,17 @@ def test_fallback_from_last_phase_closes_the_intake(pipeline):
     assert first["assistant_reply"].startswith("Mukhang")
 
 
+def test_intake_asks_about_sleep_energy_and_appetite_directly(pipeline):
+    flow, state, phases = pipeline.interviewer.TABS_FLOW, "q1_affect", []
+    while state != "complete":
+        phases.append(pipeline.interviewer.DOMAIN_CLINICAL_OBJECTIVES[state]["focus"])
+        state = flow[state]
+    assert "Sleep & Energy" in phases and "Appetite & Social Withdrawal" in phases
+    for lang in ("en", "hi", "ar", "fil"):
+        turn = pipeline.interviewer._fallback_co_therapist_turn("q3_behavior", lang)
+        assert turn["next_state"] == "q3b_appetite" and not turn["session_complete"]
+
+
 def test_crisis_turn_still_speaks_the_safety_script(pipeline):
     FakeWhisper.next_segments = [
         SimpleNamespace(text=" I want to kill myself.", no_speech_prob=0.01, avg_logprob=-0.2, words=[]),
@@ -273,9 +308,16 @@ def _finalize_with_stub_evaluator(p, session_id, monkeypatch):
         )
 
     monkeypatch.setattr(p.main, "evaluate_intake_session", fake_evaluate)
-    res = p.client.post("/api/intake/finalize", json={"session_id": session_id})
+    res = p.client.post("/api/intake/finalize", json={"session_id": session_id}, headers=_token_header(session_id))
+    assert res.status_code == 200, res.text
+    assert res.json() == {"session_id": session_id, "status": "finalized"}
+    res = p.client.get(f"/api/clinician/sessions/{session_id}", headers=_clinician_header(p))
     assert res.status_code == 200, res.text
     return res.json()
+
+
+def _clinician_header(p):
+    return {"Authorization": f"Bearer {p.main.CLINICIAN_TOKEN}"}
 
 
 def test_passive_distress_asks_a_safety_question_instead_of_moving_on(pipeline):
@@ -410,3 +452,132 @@ def test_turn_requires_consent(pipeline, monkeypatch):
     state = pipeline.main.SERVER_SESSIONS["SES-CONSENT00001"]
     assert state["region"] == "IN" and state["recording_consent"] and state["ai_consent"]
     assert state["consent_recorded_at"]
+
+
+# --- Data protection --------------------------------------------------------------------
+
+
+def test_later_turns_need_the_session_token(pipeline):
+    sid = "SES-TOKEN000001"
+    FakeWhisper.next_segments = None
+    first = _post_turn(pipeline, sid)
+    assert first.status_code == 200, first.text
+    assert first.json()["session_token"]
+
+    files = {"file": ("voice_turn.webm", pipeline.clip, "audio/webm")}
+    data = {"language": "en", "session_id": sid, "recording_consent": "true", "ai_consent": "true"}
+    assert pipeline.client.post("/api/intake/turn", files=files, data=data).status_code == 403
+    wrong = {"X-Session-Token": "not-the-token"}
+    assert pipeline.client.post("/api/intake/turn", files=files, data=data, headers=wrong).status_code == 403
+
+    second = _post_turn(pipeline, sid)
+    assert second.status_code == 200, second.text
+    assert "session_token" not in second.json()
+
+
+def test_a_failed_first_turn_can_be_retried(pipeline):
+    sid = "SES-RETRYFIRST01"
+    FakeWhisper.next_segments = [SimpleNamespace(text="", no_speech_prob=0.9, avg_logprob=-2.0, words=[])]
+    try:
+        assert _post_turn(pipeline, sid).status_code == 400
+    finally:
+        FakeWhisper.next_segments = None
+    assert sid not in pipeline.main.SERVER_SESSIONS
+    assert _post_turn(pipeline, sid).status_code == 200
+
+
+def test_finalize_needs_the_session_token(pipeline):
+    sid = "SES-FINTOKEN001"
+    _say(pipeline, sid, "Work has been stressful.")
+    res = pipeline.client.post("/api/intake/finalize", json={"session_id": sid})
+    assert res.status_code == 403
+    res = pipeline.client.post("/api/intake/finalize", json={"session_id": sid}, headers={"X-Session-Token": "guess"})
+    assert res.status_code == 403
+
+
+def test_no_plaintext_audio_is_left_on_disk(pipeline, monkeypatch):
+    sid = "SES-AUDIOENC001"
+    _say(pipeline, sid, "Work has been stressful.")
+    _say(pipeline, sid, "I sleep badly.")
+    _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+
+    files = sorted(os.listdir(os.path.join(pipeline.main.STORAGE_DIR, sid)))
+    assert files == ["master.wav.enc", "turn_000.wav.enc", "turn_001.wav.enc"]
+    with open(os.path.join(pipeline.main.STORAGE_DIR, sid, "master.wav.enc"), "rb") as f:
+        assert not f.read().startswith(b"RIFF")
+
+    res = pipeline.client.get(f"/api/sessions/audio/{sid}", headers=_clinician_header(pipeline))
+    assert res.status_code == 200
+    assert res.headers["content-type"] == "audio/wav"
+    assert res.content.startswith(b"RIFF")
+    assert pipeline.client.get(f"/api/sessions/audio/{sid}").status_code == 401
+
+
+def test_refinalizing_does_not_duplicate_the_session(pipeline, monkeypatch):
+    sid = "SES-REFINAL0001"
+    _say(pipeline, sid, "Work has been stressful.")
+    _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    queue = pipeline.client.get("/api/clinician/sessions", headers=_clinician_header(pipeline)).json()
+    assert [s["session_id"] for s in queue].count(sid) == 1
+
+
+def test_no_turns_after_the_session_is_finalized(pipeline, monkeypatch):
+    sid = "SES-CLOSED00001"
+    _say(pipeline, sid, "Work has been stressful.")
+    _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    assert _post_turn(pipeline, sid).status_code == 409
+
+
+def test_clinician_reviews_are_read_back(pipeline, monkeypatch):
+    sid = "SES-REVIEW00001"
+    _say(pipeline, sid, "Work has been stressful.")
+    summary = _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+    assert summary["reviews"] == []
+    flag_id = summary["ranked_flags"][0]["flag_id"]
+    review = {
+        "session_id": sid, "flag_id": flag_id, "is_warranted": False,
+        "revised_symptom_severity": "low", "clinician_notes": "Ordinary work stress.",
+    }
+
+    assert pipeline.client.post("/api/clinician/review", json=review).status_code == 401
+    res = pipeline.client.post("/api/clinician/review", json=review, headers=_clinician_header(pipeline))
+    assert res.status_code == 200, res.text
+    assert res.json()["timestamp"]
+    bad = dict(review, flag_id="FLAG-NOT-THERE")
+    assert pipeline.client.post("/api/clinician/review", json=bad, headers=_clinician_header(pipeline)).status_code == 404
+
+    queue = pipeline.client.get("/api/clinician/sessions", headers=_clinician_header(pipeline)).json()
+    saved = next(s for s in queue if s["session_id"] == sid)["reviews"]
+    assert len(saved) == 1
+    assert saved[0]["clinician_notes"] == "Ordinary work stress."
+    assert saved[0]["is_warranted"] is False
+
+    listed = pipeline.client.get(f"/api/clinician/reviews?session_id={sid}", headers=_clinician_header(pipeline)).json()
+    assert [r["flag_id"] for r in listed] == [flag_id]
+
+
+def test_patient_can_delete_their_session(pipeline, monkeypatch):
+    sid = "SES-WITHDRAW001"
+    _say(pipeline, sid, "Work has been stressful.")
+    _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+
+    assert pipeline.client.delete(f"/api/intake/session/{sid}").status_code == 403
+    res = pipeline.client.delete(f"/api/intake/session/{sid}", headers=_token_header(sid))
+    assert res.status_code == 200, res.text
+
+    assert sid not in pipeline.main.SERVER_SESSIONS
+    assert not os.path.exists(os.path.join(pipeline.main.STORAGE_DIR, sid))
+    assert pipeline.client.get(f"/api/clinician/sessions/{sid}", headers=_clinician_header(pipeline)).status_code == 404
+
+
+def test_clinician_can_delete_a_session(pipeline, monkeypatch):
+    sid = "SES-ERASE000001"
+    _say(pipeline, sid, "Work has been stressful.")
+    _finalize_with_stub_evaluator(pipeline, sid, monkeypatch)
+
+    assert pipeline.client.delete(f"/api/clinician/sessions/{sid}").status_code == 401
+    res = pipeline.client.delete(f"/api/clinician/sessions/{sid}", headers=_clinician_header(pipeline))
+    assert res.status_code == 200
+    assert pipeline.client.delete(f"/api/clinician/sessions/{sid}", headers=_clinician_header(pipeline)).status_code == 404
+    assert sid not in pipeline.main.SERVER_SESSIONS
