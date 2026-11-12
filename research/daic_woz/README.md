@@ -71,10 +71,18 @@ Every row also has a **net gain per 100 people**, which puts safety (catching de
 
 `--final` writes `test_lock.json` and refuses to score test again, because tuning after looking at test results makes them optimistic.
 
+## Checking pause detection
+
+```
+python -m research.daic_woz.pause_benchmark --sessions 300 301 302
+```
+
+Compares the pauses `app/prosody.py` finds in each answer with the gaps between transcript lines (transcribers start a new line at a pause): how many gaps it finds, how many pauses it reports inside a line (an upper bound on false pauses), and pause ratio next to the transcript's. On session 300 the current detector finds 19 of 26 gaps with 5 in-line pauses; the plain noise-floor version found the same 19 with 12 in-line pauses. Most missed gaps have speech-level sound in them, so the transcript times are likely off there.
+
 ## What the numbers do and don't show
 
 - English, US participants, lab head-mounted microphone. Not evidence for Hindi, Arabic or Filipino.
 - "Depressed" is PHQ-8 >= 10, a self-report score, recomputed from the score (the shipped binary label is wrong for session 409).
 - PHQ-8 has no self-harm item, so this says nothing about the crisis screen.
 - 14 depressed people in test: each miss moves recall by 7 points, so the report gives 95% ranges.
-- The app's audio pause detector finds almost no pauses on this audio (gaps are only ~10 dB below speech), so the transcript timing features (`tx_*`) carry the pause signal.
+- Pause detection on this audio relies on the noise-floor and speech-band rules in `app/prosody.py`, since gaps are only ~10 dB below speech. The transcript timing features (`tx_*`) are kept as a cross-check.

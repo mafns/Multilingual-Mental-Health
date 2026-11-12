@@ -18,6 +18,15 @@ NOISE_FLOOR_PERCENTILE = 5
 NOISE_MARGIN_DB = 6.0
 # Never treat anything this close to the peak as silence, even on very flat recordings
 MIN_SPEECH_RANGE_DB = 12.0
+# Energy is measured only in the band that carries speech, so mains hum, HVAC rumble and desk
+# thumps below it (and hiss above it) neither hide pauses nor raise the noise floor
+SPEECH_BAND_HZ = (150.0, 6000.0)
+# Once speech has started it continues until energy drops this far below the start threshold,
+# so a word that dips near the threshold is not chopped into fake micro-pauses
+HYSTERESIS_DB = 3.0
+# Bursts shorter than this (clicks, taps, mic bumps) are not speech and do not split a pause.
+# The 64 ms analysis window smears a 20 ms tap over about 80 ms, hence 0.1 s rather than less
+MIN_SPEECH_RUN_S = 0.1
 # Gaps shorter than this are articulation (stops, breaths between syllables), not pauses
 MIN_PAUSE_S = 0.25
 # Gaps at least this long count as clinically significant hesitations
@@ -51,14 +60,32 @@ def load_pcm16k(audio_path: str) -> np.ndarray:
 
 
 def _frame_db(y: np.ndarray) -> np.ndarray:
-    rms = librosa.feature.rms(y=y, frame_length=FRAME_LENGTH, hop_length=HOP_LENGTH)[0]
-    return librosa.amplitude_to_db(rms, ref=1.0)
+    """Per-frame energy in the speech band, in dB."""
+    power = np.abs(librosa.stft(y, n_fft=FRAME_LENGTH, hop_length=HOP_LENGTH)) ** 2
+    freqs = librosa.fft_frequencies(sr=SAMPLE_RATE, n_fft=FRAME_LENGTH)
+    band = (freqs >= SPEECH_BAND_HZ[0]) & (freqs <= SPEECH_BAND_HZ[1])
+    energy = power[band].sum(axis=0) / FRAME_LENGTH
+    return 10.0 * np.log10(np.maximum(energy, 1e-10))
 
 
 def noise_floor_db(recordings: Sequence[np.ndarray]) -> Optional[float]:
     """Background level shared by recordings from one microphone, in dB."""
     frames = [_frame_db(y) for y in recordings if len(y) >= FRAME_LENGTH]
     return float(np.percentile(np.concatenate(frames), NOISE_FLOOR_PERCENTILE)) if frames else None
+
+
+def _speech_mask(db: np.ndarray, floor: float) -> np.ndarray:
+    """Frames that are speech: above the start threshold, held until the lower stop threshold."""
+    peak = float(db.max())
+    start_db = min(max(peak - SILENCE_TOP_DB, floor + NOISE_MARGIN_DB), peak - MIN_SPEECH_RANGE_DB)
+    # Never hold speech on frames that are only noise fluctuating around the floor
+    stop_db = max(start_db - HYSTERESIS_DB, min(start_db, floor + HYSTERESIS_DB))
+    mask = np.zeros(db.size, dtype=bool)
+    speaking = False
+    for i, level in enumerate(db):
+        speaking = level >= (stop_db if speaking else start_db)
+        mask[i] = speaking
+    return mask
 
 
 def _speech_segments(y: np.ndarray, floor_db: Optional[float] = None) -> List[tuple]:
@@ -68,10 +95,9 @@ def _speech_segments(y: np.ndarray, floor_db: Optional[float] = None) -> List[tu
         return []
     db = _frame_db(y)
     floor = noise_floor_db([y]) if floor_db is None else floor_db
-    peak = float(db.max())
-    threshold = min(max(peak - SILENCE_TOP_DB, floor + NOISE_MARGIN_DB), peak - MIN_SPEECH_RANGE_DB)
-    loud = np.flatnonzero(np.diff(np.concatenate([[0], (db >= threshold).astype(int), [0]])))
-    intervals = [(int(a) * HOP_LENGTH, min(len(y), int(b) * HOP_LENGTH)) for a, b in zip(loud[::2], loud[1::2])]
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], _speech_mask(db, floor).astype(int), [0]])))
+    intervals = [(int(a) * HOP_LENGTH, min(len(y), int(b) * HOP_LENGTH)) for a, b in zip(edges[::2], edges[1::2])]
+    intervals = [(a, b) for a, b in intervals if (b - a) / SAMPLE_RATE >= MIN_SPEECH_RUN_S]
     merged: List[list] = []
     for start, end in intervals:
         if merged and (start - merged[-1][1]) / SAMPLE_RATE < MIN_PAUSE_S:

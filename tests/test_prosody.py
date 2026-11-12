@@ -85,3 +85,23 @@ def test_pauses_are_found_on_a_noisy_mic(tmp_path):
 
     assert r["pause_count"] == 2
     assert 1.5 < r["pause_duration_s"] < 2.5
+
+
+def test_a_click_inside_a_pause_does_not_split_it(tmp_path):
+    click = np.zeros(int(SAMPLE_RATE * 1.0))
+    click[8000:8320] = 0.5 * rng.standard_normal(320)  # 20 ms tap on the desk
+    y = np.concatenate([silence(0.5), voice(120, 1.5), click, voice((110, 160, 120), 1.5), silence(1.0), voice(130, 1.5), silence(0.5)])
+    r = analyze_audio_prosody(write(tmp_path, "click.wav", y), 10)
+
+    assert r["pause_count"] == 2
+    assert r["longest_pause_s"] > 0.9
+
+
+def test_low_rumble_during_a_pause_is_not_speech(tmp_path):
+    t = np.arange(SAMPLE_RATE) / SAMPLE_RATE
+    rumble = 0.3 * np.sin(2 * np.pi * 45 * t) * np.hanning(SAMPLE_RATE)  # traffic or HVAC thump
+    y = np.concatenate([silence(0.5), voice(120, 1.5), rumble, voice((110, 160, 120), 1.5), silence(1.0), voice(130, 1.5), silence(0.5)])
+    r = analyze_audio_prosody(write(tmp_path, "rumble.wav", y), 10)
+
+    assert r["pause_count"] == 2
+    assert 1.6 < r["pause_duration_s"] < 2.4
