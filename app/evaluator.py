@@ -1,8 +1,11 @@
 import os
 import logging
-from openai import OpenAI, APIConnectionError, APITimeoutError
-import instructor
+from types import SimpleNamespace
 from typing import List, Dict, Any, Optional
+
+import httpx
+from openai import APIConnectionError, APITimeoutError
+from pydantic import ValidationError
 
 from app.schemas import EvaluatorPayload, ExtractedClinicalEntity, IntakeSessionSummary, ClinicalFlag
 from app.align import align_quote_to_audio
@@ -23,10 +26,54 @@ EVALUATOR_MODELS = [
 MAX_DIALOGUE_CHARS = int(os.getenv("EVALUATOR_MAX_DIALOGUE_CHARS", "6000"))
 MAX_ENTITIES_PER_CALL = 8
 
-client = instructor.from_openai(
-    OpenAI(base_url=f"{OLLAMA_URL}/v1", api_key="ollama"),
-    mode=instructor.Mode.JSON
-)
+# Ollama's OpenAI-compatible endpoint always runs with the server's default context (4096 tokens) and
+# cannot be told otherwise per request. A non-English session's prompt (guidelines, idioms, transcript,
+# schema) is already around 3,400 tokens, so the reply pushed it past 4096 and Ollama silently dropped
+# the start of the prompt, instructions included. The native API takes num_ctx per request.
+EVALUATOR_NUM_CTX = int(os.getenv("EVALUATOR_NUM_CTX", "8192"))
+EVALUATOR_TIMEOUT_S = float(os.getenv("EVALUATOR_TIMEOUT_S", "900"))
+EVALUATOR_ATTEMPTS = 2
+
+
+class _OllamaStructuredChat:
+    """Minimal stand-in for instructor's client.chat.completions.create, over Ollama's native chat API.
+
+    The reply is constrained to the response model's JSON schema and validated; a reply that does not
+    validate is retried once with the validation error, as instructor did.
+    """
+
+    def __init__(self, base_url: str):
+        self._http = httpx.Client(base_url=base_url, timeout=httpx.Timeout(EVALUATOR_TIMEOUT_S, connect=2.0))
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=self.create))
+
+    def create(self, *, model: str, response_model, messages: List[dict], temperature: float = 0.0):
+        messages = list(messages)
+        for attempt in range(EVALUATOR_ATTEMPTS):
+            try:
+                res = self._http.post("/api/chat", json={
+                    "model": model,
+                    "messages": messages,
+                    "format": response_model.model_json_schema(),
+                    "stream": False,
+                    "options": {"temperature": temperature, "num_ctx": EVALUATOR_NUM_CTX},
+                })
+            except (httpx.ConnectError, httpx.TimeoutException) as exc:
+                raise APIConnectionError(request=exc.request) from exc
+            res.raise_for_status()
+            content = res.json()["message"]["content"]
+            try:
+                return response_model.model_validate_json(content)
+            except ValidationError as exc:
+                if attempt + 1 >= EVALUATOR_ATTEMPTS:
+                    raise
+                log.warning("Evaluator reply from %s did not validate; retrying once.", model)
+                messages += [
+                    {"role": "assistant", "content": content},
+                    {"role": "user", "content": f"That JSON did not match the schema: {exc}. Reply again with corrected JSON only."},
+                ]
+
+
+client = _OllamaStructuredChat(OLLAMA_URL)
 
 EVALUATOR_SYSTEM_PROMPT = """
 You are a senior clinical psychiatrist auditing a psychiatric voice intake.

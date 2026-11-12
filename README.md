@@ -135,6 +135,10 @@ your shell or a `.env` loader.
 | `RAG_STORAGE_DIR` | `storage/qdrant_db` | Guideline index location |
 | `RAG_EMBEDDING_MODEL` | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Embedding model for the index |
 | `FASTEMBED_CACHE_DIR` | `storage/fastembed_cache` | Where the embedding model is cached |
+| `INTERVIEWER_TIMEOUT_S` | `90` | How long one interviewer turn may take before the stock fallback line is used. Lower it on a GPU. |
+| `EVALUATOR_NUM_CTX` | `8192` | Context window for the end-of-session evaluator. Hindi and Arabic sessions overflow Ollama's 4096 default. |
+| `EVALUATOR_TIMEOUT_S` | `900` | How long the evaluator may run. A CPU-only 7b run takes 4 to 7 minutes. |
+| `EDGE_TTS_PROXY` | `HTTPS_PROXY` | Proxy for Edge-TTS, which ignores the usual proxy variables on its own. |
 
 ```bash
 export CLINICIAN_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(24))')"
