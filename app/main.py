@@ -27,7 +27,7 @@ from app import asr, interviewer, tts
 from app.asr import transcribe_turn
 from app.crisis import assess_crisis, classify_safety_answer, get_safety_check_question, build_safety_flags
 from app.regions import get_crisis_resource, get_deployment_region
-from app.interviewer import generate_next_intake_question, _generate_intake_closure
+from app.interviewer import GREETINGS, generate_next_intake_question, _generate_intake_closure
 from app.evaluator import evaluate_intake_session
 from app.audio import normalize_to_pcm_wav, concat_pcm_wavs, frames_to_seconds
 from app.session_store import SQLiteSessionStore, utc_now_iso
@@ -114,13 +114,6 @@ async def _warn_if_clinician_token_is_generated():
             f"       Set CLINICIAN_TOKEN explicitly for anything beyond local testing.\n",
             flush=True,
         )
-
-GREETINGS = {
-    "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
-    "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
-    "ar": "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
-    "fil": "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
-}
 
 @app.on_event("startup")
 async def _warm_up_voice_pipeline():

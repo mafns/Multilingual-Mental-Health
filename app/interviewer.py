@@ -19,38 +19,82 @@ _http = httpx.Client(base_url=OLLAMA_URL, timeout=httpx.Timeout(INTERVIEWER_TIME
 
 LANGUAGE_NAMES = {"en": "English", "hi": "Hindi (Devanagari script)", "ar": "Arabic", "fil": "Filipino (Tagalog)"}
 
-# TABS Clinical Formulation Sequence. Sleep, energy and appetite each get asked about directly: on
-# DAIC-WOZ, depressed participants reported them more often than low mood (e.g. appetite 22 of 30,
-# low mood 15 of 30), so an intake that only follows the mood thread misses people.
+# The fixed opening line, spoken before the first patient turn. It is the question behind q1_affect.
+GREETINGS = {
+    "en": "Hello. I'm here to listen. What has been weighing on your mind or causing you stress recently?",
+    "hi": "नमस्ते। मैं आपको सुनने के लिए यहाँ हूँ। हाल ही में किस बात से आपको सबसे ज़्यादा तनाव या परेशानी महसूस हो रही है?",
+    "ar": "مرحباً. أنا هنا للاستماع إليك. ما هي أكثر الأمور أو الضغوطات التي تثقل كاهلك مؤخراً؟",
+    "fil": "Kumusta. Narito ako upang makinig. Ano ang mga bagay o pagbabago na nagdudulot sa iyo ng matinding stress o bigat kamakailan?",
+}
+
+# Interview flow. Each state is the topic of the question the patient is answering; the model reads
+# their answer and asks about the next topic. The greeting (fixed text in app/main.py) asks what has
+# been weighing on them, so q1_affect is that opening.
+#
+# After the opening, the interview covers each PHQ-8 symptom with its own question. On DAIC-WOZ,
+# depressed participants reported sleep, tiredness and appetite more often than low mood (appetite
+# 22 of 30, low mood 15 of 30), and the two PHQ-2 items (low mood, loss of interest) alone caught
+# 40 of 42 positives, so none of these is left to come up by chance.
+#
+# The goals below say what to find out, not what to say: the model words each question itself, in
+# the patient's language, tied to what they just said. Only the opening, the closing and the
+# fallbacks used when the model fails are fixed text.
 TABS_FLOW = {
-    "q1_affect": "q2_trauma",
+    "q1_affect": "q1b_mood",
+    "q1b_mood": "q1c_interest",
+    "q1c_interest": "q3_behavior",
+    "q3_behavior": "q3a_energy",
+    "q3a_energy": "q3b_appetite",
+    "q3b_appetite": "q3c_self_worth",
+    "q3c_self_worth": "q3d_concentration",
+    "q3d_concentration": "q4_somatics",
+    "q4_somatics": "complete",
+    # No longer reached: the opening already asks about stressors. Kept so a session saved before
+    # this flow existed carries on instead of ending early.
     "q2_trauma": "q3_behavior",
-    "q3_behavior": "q3b_appetite",
-    "q3b_appetite": "q4_somatics",
-    "q4_somatics": "complete"
 }
 
 DOMAIN_CLINICAL_OBJECTIVES = {
     "q1_affect": {
-        "focus": "Affect & Mood Regulation",
-        "clinical_goal": "Explore persistent emotional tone, feelings of emptiness, or loss of interest/vitality over recent weeks."
+        "focus": "Opening: What Has Been Weighing on Them",
+        "clinical_goal": "Learn what has been causing them stress or weighing on their mind recently."
+    },
+    "q1b_mood": {
+        "focus": "Low Mood & Hopelessness",
+        "clinical_goal": "Find out how often over the last two weeks they have felt down, low, depressed or hopeless about things getting better."
+    },
+    "q1c_interest": {
+        "focus": "Loss of Interest or Pleasure",
+        "clinical_goal": "Find out whether they still enjoy or feel drawn to things they used to like (hobbies, time with people), or whether that interest has faded."
+    },
+    "q3_behavior": {
+        "focus": "Sleep",
+        "clinical_goal": "Find out how they have been sleeping: trouble falling or staying asleep, waking early, or sleeping much more than usual."
+    },
+    "q3a_energy": {
+        "focus": "Energy & Tiredness",
+        "clinical_goal": "Find out whether they feel tired or low on energy during the day, even for small everyday tasks."
+    },
+    "q3b_appetite": {
+        "focus": "Appetite & Eating",
+        "clinical_goal": "Find out whether their appetite or eating has changed: eating much less or much more than usual, or noticeable weight change."
+    },
+    "q3c_self_worth": {
+        "focus": "Self-Worth & Guilt",
+        "clinical_goal": "Find out how they have been feeling about themselves: feeling like a failure, worthless, or that they have let themselves or others down."
+    },
+    "q3d_concentration": {
+        "focus": "Concentration",
+        "clinical_goal": "Find out whether it has been hard to concentrate or focus, for example on work, reading, conversations or watching something."
+    },
+    "q4_somatics": {
+        "focus": "Body: Slowed Down, Restless or Tense",
+        "clinical_goal": "Find out how their body has been: moving or speaking more slowly than usual, or so restless they cannot sit still, or physical tension such as aches, headaches or chest tightness."
     },
     "q2_trauma": {
         "focus": "Stressors & Precipitating Events",
-        "clinical_goal": "Bridge from their mood to explore acute external pressures, sudden changes, or unresolved experiences."
+        "clinical_goal": "Explore acute external pressures, sudden changes, or unresolved experiences."
     },
-    "q3_behavior": {
-        "focus": "Sleep & Energy",
-        "clinical_goal": "Ask directly about sleep (trouble falling or staying asleep, or sleeping much more than usual) and about daytime tiredness or low energy."
-    },
-    "q3b_appetite": {
-        "focus": "Appetite & Social Withdrawal",
-        "clinical_goal": "Ask directly about appetite or eating changes (eating much less or more, weight change) and about pulling away from people or activities."
-    },
-    "q4_somatics": {
-        "focus": "Somatic Expressions & Physical Burden",
-        "clinical_goal": "Inquire about bodily manifestations of distress: chest tightness, tension headaches, exhaustion, or racing heart."
-    }
 }
 
 class CoTherapistTurn(BaseModel):
@@ -76,6 +120,11 @@ CLINICAL GUIDELINES:
 3. SEAMLESS BRIDGING: Use what the patient shared as a natural bridge to explore the next clinical objective.
 4. ONE THOUGHTFUL QUESTION: End with a single, open, conversational inquiry. Never ask multi-part questions.
 5. KEEP IT SPOKEN & NATURAL: Write exactly how a seasoned clinician speaks out loud—calm, warm, concise (2 to 3 sentences maximum).
+6. YOUR OWN WORDS: The clinical goal tells you what to find out, not what to say. Never read it out or
+   sound like a questionnaire item. Phrase the question freshly, in everyday language, connected to the
+   patient's own words and situation, and never repeat the wording of an earlier question.
+7. ALREADY MENTIONED: If the patient already touched on the next topic, refer back to what they said and
+   ask how much or how often, instead of asking about it as if it were new.
 """
 
 def generate_next_intake_question(
@@ -91,7 +140,8 @@ def generate_next_intake_question(
     last_user_utterance = dialogue_history[-1]["content"] if dialogue_history else ""
     previous_question = next(
         (m["content"] for m in reversed(dialogue_history[:-1]) if m.get("role") == "assistant"), ""
-    )
+    ) or GREETINGS.get(language, GREETINGS["en"])
+    earlier = _recent_conversation(dialogue_history[:-1])
     language_name = LANGUAGE_NAMES.get(language, LANGUAGE_NAMES["en"])
     domain_info = DOMAIN_CLINICAL_OBJECTIVES.get(current_state, DOMAIN_CLINICAL_OBJECTIVES["q1_affect"])
     next_domain_key = TABS_FLOW.get(current_state, "complete")
@@ -100,8 +150,12 @@ def generate_next_intake_question(
     user_prompt = f"""
 Language: {language_name}
 Current Assessment Phase: {domain_info['focus']}
+Current Clinical Goal: {domain_info['clinical_goal']}
 Next Target Phase: {next_domain_info['focus'] if next_domain_info else 'Intake Conclusion'}
 Next Clinical Goal: {next_domain_info['clinical_goal'] if next_domain_info else 'Synthesize and close'}
+
+Earlier in the conversation:
+{earlier or "(nothing yet)"}
 
 Your previous question:
 "{previous_question}"
@@ -111,7 +165,7 @@ Patient's latest words:
 
 Instructions:
 1. Determine if the patient provided meaningful insight (is_sufficient = true).
-2. If sufficient (or retry count >= 1), bridge naturally from their disclosure to explore the NEXT TARGET PHASE.
+2. If sufficient (or retry count >= 1), bridge naturally from their disclosure to explore the NEXT TARGET PHASE, asking about the Next Clinical Goal in your own words.
 3. If insufficient and retry == 0, formulate a gentle, non-judgmental clarification within the current phase.
 4. Produce the entire spoken utterance as conversational_turn in {language_name}. Keep it to 2-3 sentences.
 """
@@ -142,6 +196,16 @@ Instructions:
         "session_complete": False,
         "use_static_audio": False
     }
+
+def _recent_conversation(messages: List[dict], max_messages: int = 6, max_chars: int = 1500) -> str:
+    """The last few exchanges, so the model can tie its question to what was said and not repeat itself.
+    Kept short: the interviewer runs with a 2048-token context."""
+    lines = []
+    for m in messages[-max_messages:]:
+        speaker = "Patient" if m.get("role") == "user" else "You"
+        lines.append(f"{speaker}: {m.get('content', '').strip()}")
+    text = "\n".join(lines)
+    return text[-max_chars:]
 
 def _chat_structured(messages: List[dict], schema: type[BaseModel]) -> BaseModel:
     res = _http.post("/api/chat", json={
@@ -185,31 +249,63 @@ def _generate_intake_closure(language: str) -> Dict[str, Any]:
 def _fallback_co_therapist_turn(current_state: str, language: str) -> Dict[str, Any]:
     if TABS_FLOW.get(current_state, "complete") == "complete":
         return _generate_intake_closure(language)
+    # Fixed lines, used only when the model fails or times out. Each one asks about the topic that
+    # follows current_state. The hi/ar/fil lines need review by native speakers.
     fallbacks = {
         "q1_affect": {
-            "en": "It sounds like things have been feeling quite heavy lately. Alongside that, have there been sudden changes or outside pressures adding to that weight?",
-            "hi": "ऐसा लगता है कि हाल ही में चीज़ें काफ़ी भारी महसूस हो रही हैं। इसके साथ ही, क्या कोई अचानक आए तनाव या दबाव भी बढ़ रहे हैं?",
-            "ar": "يبدو أن الأمور كانت ثقيلة عليك مؤخراً. إلى جانب ذلك، هل حدثت تغييرات مفاجئة أو ضغوط خارجية زادت من هذا الثقل؟",
-            "fil": "Mukhang mabigat ang mga bagay para sa iyo nitong mga nakaraang araw. Bukod doon, may mga biglaang pagbabago o panlabas na presyon ba na nagpapabigat pa rito?",
+            "en": "It sounds like a lot has been resting on you. Over the last couple of weeks, how often have you felt down or hopeless about things?",
+            "hi": "लगता है आप पर काफ़ी बोझ रहा है। पिछले दो हफ़्तों में आपने कितनी बार उदास या निराश महसूस किया है?",
+            "ar": "يبدو أن الكثير كان يثقل عليك. خلال الأسبوعين الماضيين، كم مرة شعرت بالحزن أو فقدان الأمل؟",
+            "fil": "Mukhang marami kang pinapasan. Nitong nakaraang dalawang linggo, gaano kadalas kang nakaramdam ng lungkot o kawalan ng pag-asa?",
         },
-        "q2_trauma": {
-            "en": "That gives me a clearer picture of what's been piling up. When stress reaches that point, how is your day-to-day coping—especially sleep and energy?",
-            "hi": "यह समझने में मदद करता है कि क्या परेशान कर रहा है। जब इतना तनाव होता है, तो आपकी नींद और रोज़मर्रा की दिनचर्या पर क्या असर पड़ रहा है?",
-            "ar": "هذا يوضح لي أكثر ما الذي يتراكم عليك. عندما يصل الضغط إلى هذا الحد، كيف تتعامل مع يومك، خاصة نومك وطاقتك؟",
-            "fil": "Mas malinaw na sa akin kung ano ang nagpapabigat sa iyo. Kapag umaabot sa ganitong punto ang stress, kumusta ang araw-araw mo, lalo na ang tulog at lakas mo?",
+        "q1b_mood": {
+            "en": "Feeling that low can take the colour out of things. Do you still enjoy the things you used to, or has that interest faded?",
+            "hi": "इतना उदास महसूस करना हर चीज़ को फीका कर देता है। क्या आपको अब भी उन चीज़ों में मज़ा आता है जो पहले अच्छी लगती थीं?",
+            "ar": "الشعور بهذا الحزن قد يُفقد الأشياء طعمها. هل ما زلت تستمتع بالأشياء التي كنت تحبها من قبل؟",
+            "fil": "Kapag ganyan kabigat ang loob, nawawalan ng kulay ang mga bagay. Nag-eenjoy ka pa ba sa mga bagay na dati mong gusto?",
+        },
+        "q1c_interest": {
+            "en": "That gives me a better sense of how your days feel. How have you been sleeping lately?",
+            "hi": "इससे मुझे आपके दिनों के बारे में बेहतर समझ मिली। हाल में आपकी नींद कैसी रही है?",
+            "ar": "هذا يساعدني على فهم أيامك بشكل أفضل. كيف كان نومك مؤخراً؟",
+            "fil": "Mas naiintindihan ko na kung ano ang pakiramdam ng mga araw mo. Kumusta ang tulog mo nitong mga nakaraang araw?",
         },
         "q3_behavior": {
-            "en": "Running on poor sleep and low energy wears a person down. How has your appetite been lately, are you eating much less or more than usual?",
-            "hi": "नींद पूरी न होना और थकान इंसान को बहुत थका देती है। हाल में आपकी भूख कैसी रही है, क्या आप पहले से बहुत कम या ज़्यादा खा रहे हैं?",
-            "ar": "قلة النوم وانخفاض الطاقة يرهقان الإنسان كثيراً. كيف كانت شهيتك مؤخراً، هل تأكل أقل أو أكثر بكثير من المعتاد؟",
-            "fil": "Nakakapagod talaga ang kulang sa tulog at lakas. Kumusta ang gana mo sa pagkain nitong mga nakaraang araw, mas kaunti o mas marami ka bang kumakain kaysa dati?",
+            "en": "Sleep affects so much of how we feel. During the day, how has your energy been?",
+            "hi": "नींद का हमारे पूरे दिन पर असर पड़ता है। दिन में आपकी ऊर्जा कैसी रहती है?",
+            "ar": "النوم يؤثر كثيراً على ما نشعر به. كيف كانت طاقتك خلال النهار؟",
+            "fil": "Malaki ang epekto ng tulog sa pakiramdam natin. Kumusta naman ang lakas mo sa maghapon?",
+        },
+        "q3a_energy": {
+            "en": "Running low on energy wears a person down. How has your appetite been, are you eating much less or more than usual?",
+            "hi": "थकान इंसान को बहुत थका देती है। हाल में आपकी भूख कैसी रही है, क्या आप पहले से बहुत कम या ज़्यादा खा रहे हैं?",
+            "ar": "انخفاض الطاقة يرهق الإنسان كثيراً. كيف كانت شهيتك، هل تأكل أقل أو أكثر بكثير من المعتاد؟",
+            "fil": "Nakakapagod talaga ang kulang sa lakas. Kumusta ang gana mo sa pagkain, mas kaunti o mas marami ka bang kumakain kaysa dati?",
         },
         "q3b_appetite": {
-            "en": "Coping with that day after day takes a real toll. Are you feeling that stress in your body as well, like chest tightness, aches, or physical tension?",
-            "hi": "रोज़ाना इस तनाव को झेलना आसान नहीं होता। क्या आप अपने शरीर में भी कोई तकलीफ़ महसूस कर रहे हैं, जैसे सीने में भारीपन या दर्द?",
-            "ar": "التعامل مع هذا يوماً بعد يوم مرهق حقاً. هل تشعر بهذا الضغط في جسدك أيضاً، مثل ضيق في الصدر أو آلام أو توتر جسدي؟",
-            "fil": "Talagang nakakapagod harapin iyan araw-araw. Nararamdaman mo rin ba ang stress na ito sa iyong katawan, gaya ng paninikip ng dibdib, pananakit, o tensyon?",
-        }
+            "en": "Changes like that often go along with how we see ourselves. Lately, how have you been feeling about yourself?",
+            "hi": "ऐसे बदलाव अक्सर इस पर भी असर डालते हैं कि हम खुद को कैसे देखते हैं। हाल में आप अपने बारे में कैसा महसूस कर रहे हैं?",
+            "ar": "تغييرات كهذه تؤثر غالباً على نظرتنا لأنفسنا. مؤخراً، كيف تشعر تجاه نفسك؟",
+            "fil": "Kadalasan, naaapektuhan ng ganyang pagbabago ang tingin natin sa sarili. Nitong mga nakaraang araw, ano ang pakiramdam mo tungkol sa sarili mo?",
+        },
+        "q3c_self_worth": {
+            "en": "Carrying those thoughts is tiring. Has it been harder than usual to focus on things, like work, reading or a conversation?",
+            "hi": "ऐसे विचारों के साथ रहना थका देता है। क्या काम, पढ़ने या बातचीत पर ध्यान लगाना पहले से मुश्किल हो गया है?",
+            "ar": "حمل هذه الأفكار مُتعب. هل أصبح التركيز أصعب من المعتاد، في العمل أو القراءة أو أثناء الحديث؟",
+            "fil": "Nakakapagod dalhin ang ganyang mga isipin. Mas nahihirapan ka bang mag-focus ngayon, sa trabaho, pagbabasa o pakikipag-usap?",
+        },
+        "q3d_concentration": {
+            "en": "Coping with all that day after day takes a real toll. How has your body been feeling, slowed down, restless, or tense?",
+            "hi": "रोज़ इस सबको झेलना आसान नहीं होता। आपका शरीर कैसा महसूस कर रहा है, सुस्त, बेचैन, या तनाव में?",
+            "ar": "التعامل مع كل هذا يوماً بعد يوم مرهق حقاً. كيف يشعر جسدك، هل هو بطيء أو متململ أو متوتر؟",
+            "fil": "Talagang nakakapagod harapin iyan araw-araw. Kumusta ang pakiramdam ng katawan mo, mabagal ba, hindi mapakali, o tensyonado?",
+        },
+        "q2_trauma": {
+            "en": "That gives me a clearer picture of what's been piling up. How have you been sleeping lately?",
+            "hi": "इससे मुझे समझ आया कि क्या परेशान कर रहा है। हाल में आपकी नींद कैसी रही है?",
+            "ar": "هذا يوضح لي أكثر ما الذي يتراكم عليك. كيف كان نومك مؤخراً؟",
+            "fil": "Mas malinaw na sa akin kung ano ang nagpapabigat sa iyo. Kumusta ang tulog mo nitong mga nakaraang araw?",
+        },
     }
     state_dict = fallbacks.get(current_state, fallbacks["q1_affect"])
     reply = state_dict.get(language, state_dict["en"])

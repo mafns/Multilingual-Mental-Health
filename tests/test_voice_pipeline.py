@@ -252,18 +252,64 @@ def test_fallback_from_last_phase_closes_the_intake(pipeline):
     turn = pipeline.interviewer._fallback_co_therapist_turn("q4_somatics", "ar")
     assert turn["session_complete"] is True
     first = pipeline.interviewer._fallback_co_therapist_turn("q1_affect", "fil")
-    assert first["assistant_reply"].startswith("Mukhang")
+    assert first["assistant_reply"].startswith("Mukhang") and first["next_state"] == "q1b_mood"
 
 
-def test_intake_asks_about_sleep_energy_and_appetite_directly(pipeline):
-    flow, state, phases = pipeline.interviewer.TABS_FLOW, "q1_affect", []
+def _phases(interviewer):
+    flow, state, phases = interviewer.TABS_FLOW, "q1_affect", []
     while state != "complete":
-        phases.append(pipeline.interviewer.DOMAIN_CLINICAL_OBJECTIVES[state]["focus"])
+        phases.append(state)
         state = flow[state]
-    assert "Sleep & Energy" in phases and "Appetite & Social Withdrawal" in phases
-    for lang in ("en", "hi", "ar", "fil"):
-        turn = pipeline.interviewer._fallback_co_therapist_turn("q3_behavior", lang)
-        assert turn["next_state"] == "q3b_appetite" and not turn["session_complete"]
+    return phases
+
+
+def test_intake_asks_about_every_phq8_symptom(pipeline):
+    interviewer = pipeline.interviewer
+    focuses = [interviewer.DOMAIN_CLINICAL_OBJECTIVES[s]["focus"] for s in _phases(interviewer)]
+    for topic in ("Low Mood", "Loss of Interest", "Sleep", "Energy", "Appetite",
+                  "Self-Worth", "Concentration", "Slowed Down"):
+        assert sum(topic in f for f in focuses) == 1, topic
+
+
+def test_every_phase_has_a_fallback_in_every_language(pipeline):
+    interviewer = pipeline.interviewer
+    phases = _phases(interviewer)
+    for state, after in zip(phases, phases[1:] + ["complete"]):
+        for lang in ("en", "hi", "ar", "fil"):
+            turn = interviewer._fallback_co_therapist_turn(state, lang)
+            assert turn["next_state"] == after
+            assert turn["session_complete"] is (after == "complete")
+    # A session saved under the old flow keeps going.
+    assert interviewer._fallback_co_therapist_turn("q2_trauma", "hi")["next_state"] == "q3_behavior"
+
+
+def test_interviewer_is_given_the_goal_not_a_script(pipeline):
+    history = [
+        {"role": "user", "content": "Work has been brutal and I barely eat."},
+    ]
+    _ollama_handler.requests.clear()
+    pipeline.interviewer.generate_next_intake_question(history, "q3a_energy", "hi")
+    messages = _ollama_handler.requests[-1]["messages"]
+    prompt = messages[1]["content"]
+    assert "Next Target Phase: Appetite & Eating" in prompt
+    assert "Language: Hindi" in prompt
+    # The opening is passed as the question being answered, and the system prompt tells the model
+    # to word the question itself.
+    assert pipeline.main.GREETINGS["hi"] in prompt
+    assert "YOUR OWN WORDS" in messages[0]["content"]
+
+
+def test_interviewer_sees_earlier_turns(pipeline):
+    history = [
+        {"role": "assistant", "content": "How have you been sleeping?"},
+        {"role": "user", "content": "I wake at 3am every night."},
+        {"role": "assistant", "content": "How has your energy been?"},
+        {"role": "user", "content": "Drained."},
+    ]
+    _ollama_handler.requests.clear()
+    pipeline.interviewer.generate_next_intake_question(history, "q3a_energy", "en")
+    prompt = _ollama_handler.requests[-1]["messages"][1]["content"]
+    assert "Patient: I wake at 3am every night." in prompt
 
 
 def test_crisis_turn_still_speaks_the_safety_script(pipeline):
