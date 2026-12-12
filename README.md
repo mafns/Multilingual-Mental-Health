@@ -61,7 +61,7 @@ A GPU is optional. On CPU, Whisper and the 7b evaluator are noticeably slower.
 ### 1. Clone and install the backend
 
 ```bash
-git clone https://github.com/Antimatter-max/Multilingual-Mental-Health-Companion-Project.git
+git clone https://github.com/mafns/Multilingual-Mental-Health.git
 cd Multilingual-Mental-Health-Companion-Project
 
 python -m venv venv
