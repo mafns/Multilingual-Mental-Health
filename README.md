@@ -54,7 +54,7 @@ Browser (Next.js, :3000)                 Backend (FastAPI, :8000)
 | Edge-TTS | Voice for Hindi, Arabic, Tagalog (and English fallback) | Needs internet access |
 | Kokoro ONNX (optional) | Local English voice | See [Voices](#3-voices-optional) |
 
-A GPU is preffered. On CPU, Whisper and the 7b evaluator are noticeably slower.
+A GPU is preferred. On CPU, Whisper and the 7b evaluator are noticeably slower.
 
 ## Setup
 
